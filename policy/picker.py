@@ -224,7 +224,8 @@ class Planner:
         # what the camera saw (length, width, hexness in mm) and why each skill passed: for the run log
         seen = [(round(p["length"] * 1000), round(p["width"] * 1000), round(p.get("hexness", 0) * 1000),
                  int(on_fixture(p))) for p in parts]
-        ctx = {"parts": parts, "free": free, "tray": tray, "single": len(todo) == 1}
+        ctx = {"parts": parts, "free": free, "tray": tray, "single": len(todo) == 1, "low": low,
+               "kinds": {c["kind"] for c in clauses}}
         self._settle_pending(clauses, ctx)
         last, skips = info, []
         for c in todo:
@@ -289,6 +290,17 @@ class Planner:
             kind = kind or "bolt"
             pool = ctx["parts"] if ctx["single"] else free
             out = [p for p in pool if _guess_kind(p) == kind]
+            other = {"nut": "washer", "washer": "nut"}.get(kind)
+            if other and other not in ctx.get("kinds", ()):
+                # Small nuts and washers cannot be told apart from above (an M12 washer reads as a nut in a
+                # third of its looks, and every washer has a nut of nearly its outline). When the instruction
+                # names only this kind, any flat part that is not surely the other kind may be meant, as soon
+                # as the guessed ones are fewer than the wording implies or none of them has the named size.
+                need = 3 if c["rank"] == "mid" else (2 if c["rank"] or c["other"] else 1)
+                sized = not c["size"] or any(_size_class(p, kind) == c["size"] for p in out)
+                if len(out) < need or not sized:
+                    out = [p for p in pool if not _is_bolt(p) and not p.get("lean") and not _surely(p, other)
+                           and p["length"] * max(p["width"], 0.005) > SPECK]
             if not out:
                 out = [p for p in pool if _guess_kind(p) is None]    # a leaning or standing bolt looks short and fat
             if not out and ctx["single"]:
@@ -327,6 +339,19 @@ class Planner:
             c["placed"] = True
 
     def _choose(self, c, clauses, ctx):
+        """The part a clause means (_choose_words). A single tray clause never ends in a refusal: when its
+        words cannot be matched to what is seen (a size that reads one class off, a rank word with one part
+        out of sight) it falls back on the plain rule of the versions before the clause logic, the smallest,
+        nearest or largest part of the kind, which is what made those tasks work."""
+        pick, why = self._choose_words(c, clauses, ctx)
+        if pick is None and ctx["single"] and c["skill"] == "tray" and c["mem"] is None and not c["placed"]:
+            kind = c["kind"] or "bolt"
+            pool = self._cands(c, ctx) or [p for p in ctx["parts"] if _is_kind(p, kind)] or list(ctx["parts"])
+            if pool:
+                return _select(pool, kind, ctx.get("low", ""), ctx["tray"]), ""
+        return pick, why
+
+    def _choose_words(self, c, clauses, ctx):
         """The part a clause means among those on the table now, or (None, why)."""
         cands = self._cands(c, ctx)
         kind = c["kind"] or {"nut_pocket": "nut", "washer_hole": "washer"}.get(c["skill"], "bolt")
@@ -750,6 +775,23 @@ def _same_part(key, p, mem, c):
     return lo <= key / max(key0, 1e-9) <= hi
 
 
+# What _nut_af reads for a flat nut of each size (median over the look data): calibrated on the M30, it reads
+# the small ones 2 to 3 mm low, enough to call half the M16 nuts M12.
+NUT_AF_READ = {"m12": 0.0159, "m16": 0.0211, "m20": 0.0284, "m24": 0.0351, "m30": 0.0457, "m36": 0.0556}
+
+
+def _surely(p, kind):
+    """Is this flat part surely a washer / surely a nut? Only parts of 26 mm and more can be told: washers
+    from M16 up have no hexagon corners (hexness under 0.010 in 74%, never over 0.024), nuts from M20 up
+    always have (over 0.0155). Smaller ones read alike."""
+    if p.get("kind"):
+        return p["kind"] == kind
+    if _is_bolt(p) or max(p["length"], p["width"]) < 0.026:
+        return False
+    h = p.get("hexness", 0.0)
+    return h < 0.010 if kind == "washer" else h >= 0.024
+
+
 def _size_class(p, kind):
     """The kit size a part looks like: its label, else from the outline."""
     if p.get("kind") == kind and p.get("size") and not p.get("lean"):
@@ -757,8 +799,11 @@ def _size_class(p, kind):
     if kind == "bolt":
         return _bolt_size(p)
     if kind == "nut":
-        af = _nut_af(p) if not _is_edge_nut(p) or _is_flat_nut(p) else _edge_af(p)
-        return min(NUT_AF, key=lambda s: abs(NUT_AF[s] - af))
+        if _is_edge_nut(p) and not _is_flat_nut(p):
+            af = _edge_af(p)
+            return min(NUT_AF, key=lambda s: abs(NUT_AF[s] - af))
+        af = _nut_af(p)
+        return min(NUT_AF_READ, key=lambda s: abs(NUT_AF_READ[s] - af))
     od = max(p["length"], p["width"])
     return min(WASHER_OD, key=lambda s: abs(WASHER_OD[s] - od))
 
