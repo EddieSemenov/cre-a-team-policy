@@ -1,0 +1,90 @@
+"""Find parts and the fixture tray in the wrist image taken at the home pose (step 0)."""
+from __future__ import annotations
+import math
+import numpy as np
+import cv2
+
+W, H = 640, 360
+
+def ray(cam_pos, cam_R, fovy_deg, u, v):
+    f = (H / 2) / math.tan(math.radians(fovy_deg) / 2)
+    d = cam_R @ np.array([(u - W / 2) / f, -(v - H / 2) / f, -1.0])
+    return cam_pos, d / np.linalg.norm(d)
+
+def to_plane(cam_pos, cam_R, fovy, uv, z):
+    """Pixels (N,2) -> world points on the plane at height z."""
+    f = (H / 2) / math.tan(math.radians(fovy) / 2)
+    uv = np.asarray(uv, float).reshape(-1, 2)
+    dc = np.stack([(uv[:, 0] - W / 2) / f, -(uv[:, 1] - H / 2) / f, -np.ones(len(uv))], 1)
+    dw = dc @ cam_R.T
+    t = (z - cam_pos[2]) / dw[:, 2]
+    return cam_pos + dw * t[:, None]
+
+def project(cam_pos, cam_R, fovy, pts):
+    f = (H / 2) / math.tan(math.radians(fovy) / 2)
+    pc = (np.asarray(pts, float) - cam_pos) @ cam_R
+    return np.stack([W / 2 + f * pc[:, 0] / -pc[:, 2], H / 2 - f * pc[:, 1] / -pc[:, 2]], 1)
+
+def masks(rgb):
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    h, s, v = hsv[..., 0].astype(int), hsv[..., 1].astype(int), hsv[..., 2].astype(int)
+    cyan = ((h >= 80) & (h <= 110) & (s > 90) & (v > 80)).astype(np.uint8)
+    cyan = cv2.morphologyEx(cyan, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    bright = ((s < 70) & (v > 140)).astype(np.uint8)
+    return cyan, bright
+
+def find_fixture(cyan, cam_pos, cam_R, fovy):
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(cyan)
+    if n <= 1:
+        return None
+    k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    ys, xs = np.nonzero(lab == k)
+    return np.stack([xs, ys], 1)
+
+def find_parts(rgb, cam_pos, cam_R, fovy, z_part=0.015, min_px=25):
+    cyan, bright = masks(rgb)
+    keep_out = cv2.dilate(cyan, np.ones((11, 11), np.uint8))
+    m = bright & (1 - keep_out)
+    # the open fingers sit at fixed pixels at the home pose
+    m[205:, 185:265] = 0
+    m[205:, 420:515] = 0
+    m[300:, :] = 0
+    m[200:, 260:420] = 0
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    n, lab, stats, cent = cv2.connectedComponentsWithStats(m)
+    parts = []
+    for k in range(1, n):
+        if stats[k, cv2.CC_STAT_AREA] < min_px:
+            continue
+        ys, xs = np.nonzero(lab == k)
+        P = to_plane(cam_pos, cam_R, fovy, np.stack([xs, ys], 1), z_part)[:, :2]
+        # only parts on the table in front of the robot
+        c = P.mean(0)
+        if not (0.25 < c[0] < 1.1 and -0.7 < c[1] < 0.7):
+            continue
+        C = np.cov((P - c).T) if len(P) > 2 else np.eye(2) * 1e-6
+        w, V = np.linalg.eigh(C)
+        axis = V[:, 1]
+        proj = (P - c) @ axis
+        length = proj.max() - proj.min()
+        width = np.ptp((P - c) @ V[:, 0])
+        parts.append({"xy": c, "axis": axis, "length": float(length), "width": float(width),
+                      "area_m2": float(len(P)) , "px": int(len(xs))})
+    parts.sort(key=lambda p: -p["length"] * max(p["width"], 0.005))
+    return parts, cyan
+
+def find_fixture_pose(cyan, cam_pos, cam_R, fovy, z=0.0):
+    """Fixture footprint centre (xy) and yaw from the cyan mask, projected on the plane at height z."""
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(cyan)
+    if n <= 1:
+        return None
+    k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    ys, xs = np.nonzero(lab == k)
+    Pw = to_plane(cam_pos, cam_R, fovy, np.stack([xs, ys], 1), z)[:, :2].astype(np.float32)
+    (cx, cy), (w, h), ang = cv2.minAreaRect(Pw)
+    # yaw is the long side (fixture local x, 250 mm) direction; resolve the 90/180 deg ambiguity near -90 deg
+    a = math.radians(ang) if w >= h else math.radians(ang + 90)
+    cands = [a + k * math.pi / 2 for k in range(-4, 5)]
+    yaw = min(cands, key=lambda t: abs(((t + math.pi / 2) + math.pi) % (2 * math.pi) - math.pi))
+    yaw = (yaw + math.pi) % (2 * math.pi) - math.pi
+    return np.array([cx, cy]), yaw
