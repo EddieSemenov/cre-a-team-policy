@@ -145,6 +145,8 @@ class Planner:
 
     def plan(self, rgb: np.ndarray, instruction: str):
         arm = self.arm
+        if not isinstance(instruction, str):   # be liberal: a phrasing object instead of plain text
+            instruction = (instruction.get("text", "") if isinstance(instruction, dict) else str(instruction or ""))
         cp, cR = arm.camera(LOOK_Q)
         want = "washer" if "washer" in instruction.lower() else ("nut" if "nut" in instruction.lower() else "bolt")
         parts, cyan = P.find_parts(rgb, cp, cR, arm.cam_fovy, z_part=0.012)
@@ -336,17 +338,24 @@ def _nut_af(p):
 
 
 def _is_flat_nut(p):
-    if _is_bolt(p) or p["length"] > 1.45 * max(p["width"], 1e-3):
+    """A nut lying flat: square-ish outline with clear hexagon corners and a pocket-nut size.
+    Hexness >= 0.024 rejects washers (<0.01) and edge-standing nuts seen in dim light (0.017-0.022),
+    which look almost square from above and used to be sized as small flat nuts."""
+    if _is_bolt(p) or p["length"] > 1.25 * max(p["width"], 1e-3):
         return False
     af = _nut_af(p)
-    # a washer is a plain ring: big ones are nuts only if the outline shows hexagon corners
-    return af >= 0.044 or (af >= 0.032 and p.get("hexness", 0.0) > 0.021)
+    return p.get("hexness", 0.0) >= 0.024 and 0.0325 <= af <= 0.060
 
 
 def _is_edge_nut(p):
-    """A nut standing on one flat: a short, fat rectangle from above."""
-    return (not _is_bolt(p)) and 0.036 < p["length"] < 0.062 and 0.018 < p["width"] < 0.036 \
-        and p["length"] > 1.3 * p["width"]
+    """A nut standing on one flat: a short, fat rectangle from above, or in dim light a small
+    square-ish blob with weak hexagon corners (not a washer ring, which has almost none)."""
+    if _is_bolt(p):
+        return False
+    rect = 0.036 < p["length"] < 0.062 and 0.018 < p["width"] < 0.036 and p["length"] > 1.3 * p["width"]
+    dim = 0.024 < p["length"] < 0.045 and 0.012 <= p.get("hexness", 0.0) < 0.024 \
+        and p["length"] <= 1.3 * p["width"]
+    return rect or dim
 
 
 def _select(parts, want, low, tray):
@@ -385,7 +394,7 @@ def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info):
         edge = [p for p in parts if _is_edge_nut(p)]
         if edge:
             info["skip"] = "nut on its edge"
-            return self._plan_knock(max(edge, key=lambda p: p["length"]), info)
+            return _plan_topple(self, max(edge, key=lambda p: p["length"]), fxy, info)
         info["skip"] = "no nut"
         return None, info
     low = info.get("instruction", "")
@@ -524,6 +533,38 @@ def _bolt_hole_wps(self, zn, head_in_x, grip, Rg, grasp_z, a, bore, tip_below, p
         (look_p, look_R, OPEN, MAX_D, 0),
     ]
     return self._execute(wps, info)
+
+
+def _plan_topple(self, part, fxy, info):
+    """Tip over a nut standing on one flat: sweep the closed fingers through it along its bore axis
+    (the short side of its outline), a few cm above the table, pushing away from the fixture."""
+    arm = self.arm
+    xy = part["xy"]
+    ax = np.asarray(part["axis"], float)
+    ax = ax / max(np.linalg.norm(ax), 1e-9)
+    push = np.array([-ax[1], ax[0]])
+    if push @ (xy - fxy) < 0:
+        push = -push
+    _, Rl = arm.tip(LOOK_Q)
+    cur = math.atan2(Rl[1, 1], Rl[0, 1])
+    Rg = _down(_near_yaw(math.atan2(ax[1], ax[0]), cur, math.pi))   # closed fingers broadside to the push
+    z = 0.138 + 0.034          # closed pad tips ~34 mm above the table: above the nut's centre, clear of the table
+    a, b = xy - 0.065 * push, xy + 0.045 * push
+    look_p, look_R = arm.tip(LOOK_Q)
+    wps = [
+        (np.r_[a, HOVER], Rg, OPEN, MAX_D, 0),
+        (np.r_[a, HOVER], Rg, CLOSED, SLOW_D, 10),
+        (np.r_[a, z], Rg, CLOSED, SLOW_D, 0),
+        (np.r_[b, z], Rg, CLOSED, SLOW_D, 2),
+        (np.r_[b, HOVER], Rg, CLOSED, MAX_D, 0),
+        (look_p, look_R, OPEN, MAX_D, 0),
+    ]
+    info["mode"] = "knock"
+    plan, info = self._execute(wps, info)
+    if plan is None:
+        info.pop("unsafe", None); info.pop("ik_fail", None)
+        return self._plan_knock(part, info)
+    return plan, info
 
 
 def _plan_knock(self, part, info):
