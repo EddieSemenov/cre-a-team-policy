@@ -66,6 +66,7 @@ class Planner:
     def reset(self):
         self.nut_tries = 0
         self.hole_tries = 0
+        self.hole_knocks = 0
         self.washer_tries = 0
         self.stand_tries = 0
 
@@ -244,8 +245,16 @@ class Planner:
             grasp_z = 0.135                       # lying bolt: pads meet the shank, not the table
         info["tray"] = tray.round(3).tolist()
         Rg = _down(yaw)
-        # drop yaw: lay a bolt along the tray's long side (fixture y)
-        dyaw = fyaw
+        # drop yaw: lay a bolt along the tray's long side (fixture y). The tray is only 95 mm wide between
+        # its front wall and the 115 mm block, so fully open fingers hit the block: a bolt is let go with
+        # the fingers opened just past its shank, and a round part with the fingers along the long side.
+        if want == "bolt":
+            dyaw = fyaw
+            d_held = 0.016 if L < 0.073 else (0.024 if L < 0.102 else 0.030)
+            release = float(np.clip((d_held + 0.022 + 0.018) / 0.153, 0.3, 0.5))
+        else:
+            dyaw = fyaw + math.pi / 2
+            release = OPEN
         dyaw = cur + ((dyaw - cur + math.pi / 2) % math.pi - math.pi / 2)
         Rd = _down(dyaw)
         carry = 0.42 if pose == "standing" else 0.32   # held part clears the 115 mm block on the way to the tray
@@ -259,7 +268,8 @@ class Planner:
             (np.r_[xy, carry], Rg, CLOSED, SLOW_D * 1.5, 0),
             (np.r_[tray, carry], Rd, CLOSED, MAX_D, 0),
             (np.r_[tray, drop], Rd, CLOSED, SLOW_D * 1.5, 2),
-            (np.r_[tray, drop], Rd, OPEN, SLOW_D, 14),
+            (np.r_[tray, drop], Rd, release, SLOW_D, 14),
+            (np.r_[tray, max(drop + 0.11, 0.26)], Rd, OPEN, MAX_D, 0),   # fingers clear of the block before opening wide
             (np.r_[tray, carry], Rd, OPEN, MAX_D, 0),
             (look_p, look_R, OPEN, MAX_D, 0),
         ]
@@ -415,7 +425,7 @@ def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info):
     # pocket flats face the fixture's +-y: finger-open axis along fixture y, nearest of the 60 deg options
     pyaw = _near_yaw(fyaw + math.pi / 2, gyaw, math.pi / 3)
     grasp_z = 0.134   # pads close just above the table instead of pressing into it
-    release_z = BLOCK_TOP + 0.004 + (0.0015 + PAD_C + PAD_HALF)   # nut bottom just above the pocket mouth
+    release_z = BLOCK_TOP + 0.0075 + (0.0015 + PAD_C + PAD_HALF)  # nut just above the pocket mouth, finger links off the block
     xy = nut["xy"] - np.array([0.0038, 0.0017])  # measured bias of the blob centre for a flat nut
     Rg, Rp = _down(gyaw), _down(pyaw)
     look_p, look_R = arm.tip(LOOK_Q)
@@ -473,13 +483,16 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info):
     if (any(w in ctx for w in small_words) and size != "m16") or (any(w in ctx for w in big_words) and size == "m16"):
         info["skip"] = f"selected bolt looks {size}, which the instruction does not ask for"  # never seat a decoy
         return None, info
-    self.hole_tries = getattr(self, "hole_tries", 0) + 1
-    if self.hole_tries > 2:
+    if getattr(self, "hole_tries", 0) >= 2:
         info["skip"] = "bolt: out of tries"
         return None, info
-    if L < 0.75 * (length + head_h):
-        info["skip"] = "bolt not lying flat"   # leaning or standing: knock it over first
+    # A lying bolt in shadow can read up to ~30% short, so only a clearly short outline means it is
+    # leaning or standing. Knock that over once (not counted as a placement try), then pick it lying.
+    if L < 0.62 * (length + head_h) and getattr(self, "hole_knocks", 0) < 1:
+        self.hole_knocks = getattr(self, "hole_knocks", 0) + 1
+        info["skip"] = "bolt not lying flat"
         return self._plan_knock(bolt, info)
+    self.hole_tries = getattr(self, "hole_tries", 0) + 1
     head, tip = _head_end(arm, bolt, d / 2)
     bias = np.array([0.0038, 0.0017])
     head, tip = head - bias, tip - bias
