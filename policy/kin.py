@@ -35,6 +35,42 @@ class Arm:
                 R = R @ _axis_rot(b["axis"], q[b["joint"]])  # joint pos is at body origin (jpos 0)
         return p, R
 
+    BOX_BODIES = ("shoulder_link", "upper_arm_link", "forearm_link", "wrist_1_link", "wrist_2_link",
+                  "wrist_3_link", "tool0")
+
+    def joint_origins(self, q):
+        """Base-frame positions of the joint origins the real arm's safety box watches."""
+        p, R = np.zeros(3), np.eye(3)
+        base, out = None, []
+        for b in self.tip_chain:
+            p = p + R @ np.array(b["pos"]); R = R @ _qmat(b["quat"])
+            if b["joint"] is not None:
+                R = R @ _axis_rot(b["axis"], q[b["joint"]])
+            if b["name"] == "base_link":
+                base = p.copy()
+            if b["name"] in self.BOX_BODIES:
+                out.append(p.copy())
+        return np.array(out) - base
+
+    def safety_margin(self, q):
+        """Smallest distance (m, or rad for joints) to the protective-stop limits; negative = violation."""
+        P = self.joint_origins(q)
+        m = min(P[:, 2].min() + 0.20, 0.45 - P[:, 1].max(), P[:, 1].min() + 0.60,
+                P[:, 0].min() + 0.50, 0.95 - P[:, 0].max())
+        j1 = -2.932028
+        m = min(m, q[0] - (j1 - math.pi / 2), (j1 + math.pi / 2) - q[0])
+        m = min(m, q[2] - math.radians(-160.0), math.radians(-30.0) - q[2])
+        return m
+
+    def flange(self, q):
+        """tool0 origin (the point the real arm's 0.6 m/s safety limit watches)."""
+        chain = []
+        for b in self.tip_chain:
+            chain.append(b)
+            if b["name"] == "tool0":
+                break
+        return self._walk(chain, q)[0]
+
     def tip(self, q):
         p, R = self._walk(self.tip_chain, q)
         sp, sR = self.tip_site

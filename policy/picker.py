@@ -23,7 +23,8 @@ HOME_Q = np.array([-2.932028, -1.278959, -2.076159, -1.365526, 1.570474, 0.61517
 LOOK_Q = np.array([-2.6859, -1.4406, -1.3922, -1.8879, 1.5703, 0.5995])
 MAX_D = 0.048          # rad per step, under the 0.05 clamp
 SLOW_D = 0.02          # near the part and the tray
-LOOK_STEPS = 20
+FLANGE_STEP = 0.014    # m per 50 ms step = 0.32 m/s at the flange; the protective stop is at 0.6 m/s
+LOOK_SETTLE = 4
 OPEN, CLOSED = 1.0, 0.0
 PAD_C = 0.081          # pad centre below the TCP along the approach axis
 PAD_HALF = 0.033
@@ -59,11 +60,16 @@ def _interp(q_from, q_to, max_d):
 class Planner:
     def __init__(self, arm: Arm):
         self.arm = arm
+        self.nut_tries = 0
+
+    def reset(self):
+        self.nut_tries = 0
+        self.hole_tries = 0
 
     def look_chunk(self):
-        qs = _interp(HOME_Q, LOOK_Q, MAX_D)
-        qs += [LOOK_Q] * (LOOK_STEPS - len(qs))
-        return self._to_actions(HOME_Q, qs[:LOOK_STEPS], [OPEN] * LOOK_STEPS)
+        qs = _interp(HOME_Q, LOOK_Q, 0.01)
+        qs += [LOOK_Q] * LOOK_SETTLE
+        return self._to_actions(HOME_Q, qs, [OPEN] * len(qs))
 
     def _cartesian(self, q, p0, R0, p1, R1, speed):
         """Straight-line TCP path p0->p1 with rotation interpolation; joint steps <= speed,
@@ -100,7 +106,24 @@ class Planner:
             step_q.append(dense[-1])
         return step_q, True
 
+    def _slow(self, q_start, qs, grips):
+        """Re-time a joint path so the flange moves at most FLANGE_STEP and every joint at most MAX_D per step."""
+        out_q, out_g = [], []
+        prev = np.array(q_start, float)
+        fprev = self.arm.flange(prev)
+        for q, g in zip(qs, grips):
+            q = np.array(q, float)
+            f = self.arm.flange(q)
+            n = max(1, int(math.ceil(max(np.linalg.norm(f - fprev) / FLANGE_STEP,
+                                         np.abs(q - prev).max() / MAX_D))))
+            for k in range(1, n + 1):
+                out_q.append(prev + (q - prev) * (k / n)); out_g.append(g)
+            prev, fprev = q, f
+        return out_q, out_g
+
     def _to_actions(self, q_start, qs, grips):
+        qs, grips = self._slow(q_start, qs, grips)
+        # ease in and out of every move: no step more than ~1.6x the previous one at the ends
         acts, prev = [], np.array(q_start, float)
         for q, g in zip(qs, grips):
             d = np.clip(q - prev, -0.05, 0.05)
@@ -162,18 +185,18 @@ class Planner:
         if pose == "standing":
             grasp_z = 0.045 + PAD_C + PAD_HALF   # pads around the upper shank
         elif pose == "leaning":
-            grasp_z = 0.012 + PAD_C + PAD_HALF
+            grasp_z = 0.137                       # pad tips just above the table as they close
         elif want == "washer" or part["length"] < 0.07:
-            grasp_z = 0.0015 + PAD_C + PAD_HALF
+            grasp_z = 0.130                       # washer / small flat part: pads close at the rim
         else:
-            grasp_z = 0.003 + PAD_C + PAD_HALF
+            grasp_z = 0.135                       # lying bolt: pads meet the shank, not the table
         info["tray"] = tray.round(3).tolist()
         Rg = _down(yaw)
         # drop yaw: lay a bolt along the tray's long side (fixture y)
         dyaw = fyaw
         dyaw = cur + ((dyaw - cur + math.pi / 2) % math.pi - math.pi / 2)
         Rd = _down(dyaw)
-        carry = 0.36 if pose == "standing" else HOVER + 0.05
+        carry = 0.42 if pose == "standing" else 0.32   # held part clears the 115 mm block on the way to the tray
         drop = 0.20 if pose == "standing" else TRAY_DROP
         look_p, look_R = arm.tip(LOOK_Q)
         wps = [  # (position, rotation, gripper, speed, hold steps)
@@ -208,11 +231,35 @@ class Planner:
         # finish exactly on the look pose and let the arm settle, ready to look again
         tail = _interp(q, LOOK_Q, MAX_D) if np.abs(q - LOOK_Q).max() > 1e-9 else []
         qs += tail + [LOOK_Q] * 4; grips += [OPEN] * (len(tail) + 4)
+        worst = min(arm.safety_margin(qq) for qq in qs[::2] + [qs[-1]])
+        info["margin"] = round(float(worst), 3)
+        if worst < 0.025:
+            info["unsafe"] = True   # would leave the real arm's safety box or joint ranges: don't run it
+            return None, info
         return self._to_actions(LOOK_Q, qs, grips), info
 
 
 def _is_bolt(p):
-    return p["length"] >= 1.6 * max(p["width"], 1e-3) or p["length"] >= 0.075
+    return p["length"] >= 2.1 * max(p["width"], 1e-3) or p["length"] >= 0.075
+
+
+def _nut_af(p):
+    """Across-flats estimate from the outline's mean radius (calibrated on flat M30 nuts)."""
+    return 1.99 * p.get("mean_r", 0.0) if p.get("mean_r") else min(p["length"], p["width"])
+
+
+def _is_flat_nut(p):
+    if _is_bolt(p) or p["length"] > 1.45 * max(p["width"], 1e-3):
+        return False
+    af = _nut_af(p)
+    # a washer is a plain ring: big ones are nuts only if the outline shows hexagon corners
+    return af >= 0.044 or (af >= 0.032 and p.get("hexness", 0.0) > 0.021)
+
+
+def _is_edge_nut(p):
+    """A nut standing on one flat: a short, fat rectangle from above."""
+    return (not _is_bolt(p)) and 0.036 < p["length"] < 0.062 and 0.018 < p["width"] < 0.036 \
+        and p["length"] > 1.3 * p["width"]
 
 
 def _select(parts, want, low, tray):
@@ -242,13 +289,21 @@ def _near_yaw(target, cur, period):
 def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info):
     """Pick the nut (the biggest roundish part) and drop it into the hex pocket that matches its size."""
     arm = self.arm
-    round_parts = [p for p in parts if p["length"] < 1.45 * max(p["width"], 1e-3) and p["length"] > 0.03]
+    self.nut_tries = getattr(self, "nut_tries", 0) + 1
+    if self.nut_tries > 3:
+        info["skip"] = "nut: out of tries"
+        return None, info
+    round_parts = [p for p in parts if _is_flat_nut(p)]
     if not round_parts:
+        edge = [p for p in parts if _is_edge_nut(p)]
+        if edge:
+            info["skip"] = "nut on its edge"
+            return self._plan_knock(max(edge, key=lambda p: p["length"]), info)
         info["skip"] = "no nut"
         return None, info
     low = info.get("instruction", "")
     nut = _select(round_parts, "nut", low, fxy)
-    af = min(nut["length"], nut["width"])
+    af = _nut_af(nut)
     size = "m24" if af < 0.041 else ("m30" if af < 0.0505 else "m36")
     pocket = fxy + Rf @ POCKETS[size][0]
     info.update(mode="nut_pocket", nut=(nut["xy"].round(3).tolist(), round(af, 3)), size=size,
@@ -315,8 +370,16 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info):
     L = bolt["length"]
     size = "m16" if L < 0.073 else ("m24" if L < 0.102 else "m30")
     length, head_h, d, bore_local = BOLTS[size]
-    if size != "m16" and "smaller" in low:
-        info["skip"] = f"selected bolt looks {size}, not the smaller one"   # never put the decoy in a hole
+    small_words = ("smaller", "smallest", "shorter", "shortest", "little")
+    big_words = ("larger", "largest", "longer", "longest", "bigger", "biggest")
+    ctx = re.search(r"((?:\w+\s+){0,4})bolts?\b((?:\s+\w+){0,4})", low)
+    ctx = ctx.group(0) if ctx else low
+    if (any(w in ctx for w in small_words) and size != "m16") or (any(w in ctx for w in big_words) and size == "m16"):
+        info["skip"] = f"selected bolt looks {size}, which the instruction does not ask for"  # never seat a decoy
+        return None, info
+    self.hole_tries = getattr(self, "hole_tries", 0) + 1
+    if self.hole_tries > 2:
+        info["skip"] = "bolt: out of tries"
         return None, info
     if L < 0.75 * (length + head_h):
         info["skip"] = "bolt not lying flat"   # leaning or standing: knock it over first
@@ -339,15 +402,26 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info):
     grasp_z = depth + 0.002
     a = grasp_z - d / 2                         # TCP -> bolt axis, along the approach
     head_in_x = float(Rg[:2, 0] @ (-u))         # >0: the head lies along TCP +x
-    # place frame: approach horizontal toward the block (fixture +x), bolt axis vertical with the head up
-    zn = np.r_[Rf @ np.array([1.0, 0.0]), 0.0]
+    tip_below = (length + head_h) - s_grip                   # tip below the grip point once vertical
+    place_z = BLOCK_TOP + 0.0135 + 0.004                      # pad lower edge just clear of the block top
+    look_p, look_R = arm.tip(LOOK_Q)
+    # try approach directions until one keeps the whole arm inside the safety box
+    for ang in (0.0, math.pi / 2, -math.pi / 2, math.pi / 4, -math.pi / 4):
+        c2, s2 = math.cos(ang), math.sin(ang)
+        zn = np.r_[Rf @ np.array([c2, s2]), 0.0]
+        plan, out = self._bolt_hole_wps(zn, head_in_x, grip, Rg, grasp_z, a, bore, tip_below, place_z,
+                                        look_p, look_R, dict(info))
+        if plan is not None:
+            return plan, out
+    info["skip"] = "no safe approach for the bolt"
+    return None, info
+
+
+def _bolt_hole_wps(self, zn, head_in_x, grip, Rg, grasp_z, a, bore, tip_below, place_z, look_p, look_R, info):
     xn = np.array([0.0, 0.0, 1.0 if head_in_x > 0 else -1.0])
     yn = np.cross(zn, xn)
     Rp = np.stack([xn, yn, zn], 1)
-    tip_below = (length + head_h) - s_grip                   # tip below the grip point once vertical
-    place_z = BLOCK_TOP + 0.0135 + 0.004                      # pad lower edge just clear of the block top
     tcp_xy = bore - a * zn[:2]
-    look_p, look_R = arm.tip(LOOK_Q)
     wps = [
         (np.r_[grip, HOVER], Rg, OPEN, MAX_D, 0),
         (np.r_[grip, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
@@ -388,6 +462,7 @@ def _plan_knock(self, part, info):
 
 
 Planner._plan_bolt_hole = _plan_bolt_hole
+Planner._bolt_hole_wps = _bolt_hole_wps
 Planner._plan_knock = _plan_knock
 
 

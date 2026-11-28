@@ -72,14 +72,16 @@ def find_parts(rgb, cam_pos, cam_R, fovy, z_part=0.015, min_px=25):
         # hexagon phase: boundary radius modulates 6-fold, peaks at the corners
         blob = (lab == k).astype(np.uint8)
         cnts, _ = cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        hex_corner = None
+        hex_corner, hexness, mean_r = None, 0.0, 0.0
         if cnts:
             b = max(cnts, key=len).reshape(-1, 2).astype(float)
             B = to_plane(cam_pos, cam_R, fovy, b, z_part)[:, :2] - c
             th = np.arctan2(B[:, 1], B[:, 0]); r = np.hypot(B[:, 0], B[:, 1])
             z6 = np.sum((r - r.mean()) * np.exp(6j * th))
             hex_corner = float(np.angle(z6) / 6)
-        parts.append({"hex_corner": hex_corner, "xy": c, "axis": axis, "length": float(length), "width": float(width),
+            hexness = float(abs(z6) / (len(r) * max(r.mean(), 1e-6)))
+            mean_r = float(r.mean())
+        parts.append({"hexness": hexness, "mean_r": mean_r, "hex_corner": hex_corner, "xy": c, "axis": axis, "length": float(length), "width": float(width),
                       "area_m2": float(len(P)) , "px": int(len(xs)), "uv": np.stack([xs, ys], 1)})
     parts.sort(key=lambda p: -p["length"] * max(p["width"], 0.005))
     return parts, cyan

@@ -16,10 +16,10 @@ import numpy as np
 from rc_sdk.policy import Policy
 
 from .kin import Arm
-from .picker import LOOK_STEPS, Planner
+from .picker import Planner
 
 HERE = Path(__file__).resolve().parent
-MAX_ATTEMPTS = 5
+MAX_ATTEMPTS = 7
 HOLD = {"type": "joint_delta", "values": [0.0] * 6, "gripper": 1.0}
 
 
@@ -32,6 +32,7 @@ class PickerPolicy(Policy):
     def load(self) -> None:
         self.planner = Planner(Arm(HERE / "arm.json"))
         self.look = self.planner.look_chunk()
+        self.look_steps = len(self.look)
         self.episode = None
         self.plan = None
         self.plan_start = None
@@ -42,10 +43,11 @@ class PickerPolicy(Policy):
         ep, step = obs["episode_id"], int(obs["step"])
         if ep != self.episode or step == 0:
             self.episode, self.plan, self.plan_start, self.attempts = ep, None, None, 0
+            self.planner.reset()
         if self.attempts >= MAX_ATTEMPTS:
             return {"type": "action_chunk", "actions": [HOLD] * 16}
-        if step < LOOK_STEPS:
-            return {"type": "action_chunk", "actions": self.look[step:min(step + 16, LOOK_STEPS)]}
+        if step < self.look_steps:
+            return {"type": "action_chunk", "actions": self.look[step:min(step + 16, self.look_steps)]}
         if self.plan is None:
             t = time.time()
             try:
