@@ -17,6 +17,7 @@ import numpy as np
 
 from .kin import Arm
 from . import perception as P
+from .parse import parse_instruction, clause_skill, normalise as _normalise_text
 
 HERE = Path(__file__).resolve().parent
 HOME_Q = np.array([-2.932028, -1.278959, -2.076159, -1.365526, 1.570474, 0.615173307])
@@ -85,6 +86,9 @@ class Planner:
         self.washer_tries = 0
         self.stand_tries = 0
         self.lean_tries = 0
+        self.clauses = None      # the instruction as ordered clauses, each with its own state (see plan)
+        self.clause_text = None
+        self.pending = None      # the pick-and-place now running: which clause, what it took, was it held
 
     def look_chunk(self):
         qs = _interp(HOME_Q, LOOK_Q, 0.01)
@@ -162,10 +166,14 @@ class Planner:
         can fool."""
         self.last_check = {"grip": grip}
         if grip is not None and 0.0 <= float(grip) <= 1.0:
-            return float(grip) > GRIP_HELD_MIN
-        g = P.finger_gap(rgb)
-        self.last_check["gap"] = g
-        return g < 0 or g > HELD_MIN
+            held = float(grip) > GRIP_HELD_MIN
+        else:
+            g = P.finger_gap(rgb)
+            self.last_check["gap"] = g
+            held = g < 0 or g > HELD_MIN
+        if getattr(self, "pending", None) is not None:
+            self.pending["held"] = bool(held)       # plan() reads this at the next look
+        return held
 
     def plan(self, rgb: np.ndarray, instruction: str):
         arm = self.arm
@@ -194,7 +202,9 @@ class Planner:
         free = [p for p in parts if not on_fixture(p)]
         # a small bolt leaning on the block is invisible to find_parts: add it as a part of its own when
         # the instruction names more bolts than the camera found, and let the bolt skills pull it off
-        if "bolt" in low and getattr(self, "lean_tries", 0) < LEAN_TRIES:
+        clauses = self._clauses(instruction, low)
+        lean_used = max([c["count"].get("lean_tries", 0) for c in clauses if c["kind"] in ("bolt", None)] or [0])
+        if "bolt" in low and lean_used < LEAN_TRIES:
             seen_bolts = sum(1 for p in free if _is_bolt(p))
             if seen_bolts < _bolts_named(low):
                 for ln in P.find_leaners(rgb, cyan, cp, cR, arm.cam_fovy, fxy, Rf)[:1]:
@@ -203,61 +213,195 @@ class Planner:
                           "mean_r": 0.0, "af_hex": 0.0, "hex_corner": None, "px": ln["px"],
                           "uv": np.zeros((0, 2), int), "fix": (fxy, Rf)}
                     free.append(lp); parts.append(lp)
-        # one skill per goal the instruction names, tried in the order they are mentioned; each returns
-        # None when its part is not (or no longer) available, and the look-plan-retry loop moves on
-        skills = []
-        def at(*words):
-            idx = [low.find(w) for w in words if w in low]
-            return min(idx) if idx else None
-        standing = any(w in low for w in ("stand", "upright", "on its head", "head down", "head-down", "vertical"))
-        if (i := at("tray")) is not None:
-            if standing and "bolt" in low:
-                skills.append((i, lambda: self._plan_bolt_standing_tray(free, fxy, fyaw, Rf, tray, dict(info))))
-            else:
-                skills.append((i, lambda: self._plan_tray(parts, low, tray, Rf, dict(info))))
-        if (i := at("pocket")) is not None:
-            skills.append((i, lambda: self._plan_nut_pocket(free, fxy, fyaw, Rf, dict(info))))
-        if (i := at("hole")) is not None:
-            wi, bi = at("washer"), at("bolt")
-            if wi is not None:   # a washer over a hole goes down before any bolt through it
-                skills.append((min(i, wi) - 0.5, lambda: self._plan_washer_hole(free, fxy, fyaw, Rf, dict(info))))
-            if bi is not None:
-                skills.append((i, lambda: self._plan_bolt_hole(free, fxy, fyaw, Rf, dict(info))))
-        if not skills:
+        # The instruction as ordered clauses (parse.py): which part goes to which seat. Each clause keeps its
+        # own tries and a "placed" flag; a clause that is placed is never run again, on any part.
+        todo = [c for c in clauses if c["skill"]]
+        if not todo:
             info["skip"] = "no known goal in the instruction"
             return None, info
         # what the camera saw (length, width, hexness in mm) and why each skill passed: for the run log
         seen = [(round(p["length"] * 1000), round(p["width"] * 1000), round(p.get("hexness", 0) * 1000),
                  int(on_fixture(p))) for p in parts]
+        ctx = {"parts": parts, "free": free, "tray": tray, "single": len(todo) == 1}
+        self._settle_pending(clauses, ctx)
         last, skips = info, []
-        for _, fn in sorted(skills, key=lambda t: t[0]):
-            plan, out = fn()
+        for c in todo:
+            if c["placed"]:
+                continue
+            target, why = self._choose(c, clauses, ctx)
+            if target is None:
+                skips.append(why)
+                last = dict(info, skip=why)
+                continue
+            base = dict(info, clause=clauses.index(c))
+            for k in COUNTERS:                          # the skills count their tries on the planner: per clause
+                setattr(self, k, c["count"].get(k, 0))
+            if c["skill"] == "tray":
+                c["count"]["tray_tries"] = c["count"].get("tray_tries", 0) + 1
+                if c["count"]["tray_tries"] > TRAY_TRIES and not ctx["single"]:
+                    plan, out = None, dict(base, skip="tray: out of tries")
+                else:
+                    plan, out = self._plan_tray(parts, low, tray, Rf, base, target=target, want=c["kind"] or "bolt")
+            elif c["skill"] == "standing_tray":
+                plan, out = self._plan_bolt_standing_tray(free, fxy, fyaw, Rf, tray, base, target=target)
+            elif c["skill"] == "nut_pocket":
+                plan, out = self._plan_nut_pocket(free, fxy, fyaw, Rf, base, target=target)
+            elif c["skill"] == "washer_hole":
+                plan, out = self._plan_washer_hole(free, fxy, fyaw, Rf, base, target=target)
+            else:
+                plan, out = self._plan_bolt_hole(free, fxy, fyaw, Rf, base, target=target)
+            for k in COUNTERS:
+                c["count"][k] = getattr(self, k, 0)
             if plan is not None:
+                out.setdefault("mode", "tray")
                 out["seen"], out["skips"] = seen, skips
+                if out["mode"] in PLACE_MODES:          # a pick-and-place: remember what was taken (see _settle_pending)
+                    self.pending = {"clause": clauses.index(c), "held": None,
+                                    "key": LEAN_KEY if target.get("lean") else _size_key(target, c),
+                                    "size": target.get("size") if target.get("kind") else None,
+                                    "count": len(self._cands(c, ctx)),
+                                    "others": [np.array(p["xy"], float) for p in parts if p is not target]}
                 return plan, out
             skips.append(out.get("skip") or ("unsafe" if out.get("unsafe") else ("ik_fail" if "ik_fail" in out else "?")))
             last = out
+        if all(c["placed"] for c in todo):
+            last = dict(info, skip="all placed")        # done: hold still, never touch what is left on the table
         last["seen"], last["skips"] = seen, skips
         return None, last
 
-    def _plan_tray(self, parts, low, tray, Rf, info):
+    # ------------------------------------------------------------------ clauses: which part, and is it done
+
+    def _clauses(self, instruction, low):
+        if getattr(self, "clauses", None) is None or getattr(self, "clause_text", None) != instruction:
+            cl = parse_instruction(instruction) or _keyword_clauses(low)
+            for c in cl:
+                c.update(skill=clause_skill(c), placed=False, count={}, mem=None, n_seen=0)
+            self.clauses, self.clause_text, self.pending = cl, instruction, None
+        return self.clauses
+
+    def _cands(self, c, ctx):
+        """The parts a clause may mean, before its size or position words are applied."""
+        free, kind = ctx["free"], c["kind"]
+        if c["skill"] == "tray":
+            kind = kind or "bolt"
+            pool = ctx["parts"] if ctx["single"] else free
+            out = [p for p in pool if _guess_kind(p) == kind]
+            if not out:
+                out = [p for p in pool if _guess_kind(p) is None]    # a leaning or standing bolt looks short and fat
+            if not out and ctx["single"]:
+                out = list(pool)
+            return out
+        if c["skill"] == "standing_tray":
+            return [p for p in free if _is_bolt(p) or (not p.get("kind") and p["length"] > 0.05)]
+        if c["skill"] == "nut_pocket":
+            return [p for p in free if _is_flat_nut(p) or _is_edge_nut(p)]
+        if c["skill"] == "washer_hole":
+            flat = [p for p in free if not _is_bolt(p) and p["length"] < 1.45 * max(p["width"], 1e-3)]
+            flat = [p for p in flat if p.get("hexness", 0.0) < 0.022] or flat     # rings, not hexagons
+            if any(p.get("kind") for p in free):
+                flat = [p for p in free if p.get("kind") == "washer"]
+            return flat
+        return [p for p in free if _is_bolt(p)]
+
+    def _settle_pending(self, clauses, ctx):
+        """The last plan was a pick-and-place for one clause. If the part came up in the fingers and there is
+        now one part fewer of its kind on the table, the clause is placed. If it came up but is still on the
+        table somewhere (dropped), only that same part may be taken again: never its neighbour."""
+        pend, self.pending = getattr(self, "pending", None), None
+        if pend is None or pend["held"] is False or pend["clause"] >= len(clauses):
+            return
+        c = clauses[pend["clause"]]
+        left = len(self._cands(c, ctx))
+        if not c["all"]:
+            c["mem"] = (pend["key"], pend["size"])
+            c["others"] = pend.get("others", [])
+            if left < pend["count"]:
+                c["placed"] = True
+        elif left == 0:
+            c["placed"] = True
+
+    def _choose(self, c, clauses, ctx):
+        """The part a clause means among those on the table now, or (None, why)."""
+        cands = self._cands(c, ctx)
+        kind = c["kind"] or {"nut_pocket": "nut", "washer_hole": "washer"}.get(c["skill"], "bolt")
+        noun = kind
+        if not any(d is not c and d["placed"] and d["kind"] == c["kind"] for d in clauses):
+            c["n_seen"] = max(c["n_seen"], len(cands))
+        if not cands:
+            return None, f"no {noun}"
+        key = lambda p: _size_key(p, c)
+        if c["mem"] is not None:                      # it was lifted once: only that same part again
+            # a part that still lies where another lay at that pick is that other part, whatever its size
+            # looks like; the dropped one can look different where it landed (half in shadow, on its side)
+            moved = [p for p in cands if all(np.linalg.norm(p["xy"] - o) > STAYED for o in c.get("others", []))]
+            cands = [p for p in moved if _same_part(key(p), p, c["mem"], c)] or moved
+            if not cands:
+                return None, f"{noun}: the part taken before is not on the table"
+            # which part the clause means was settled at the first pick: no size or rank test again
+            return min(cands, key=lambda p: abs(math.log(max(key(p), 1e-9) / max(c["mem"][0], 1e-9)))), ""
+        if c["size"]:
+            cands = [p for p in cands if _size_class(p, kind) == c["size"]]
+            if not cands:
+                return None, f"no {c['size']} {noun}"
+        if c["other"]:                                # "the other bolt": not one an earlier clause took
+            taken = [d["mem"] for d in clauses if d is not c and d["kind"] == c["kind"] and d["mem"] is not None]
+            cands = [p for p in cands if not any(_same_part(key(p), p, m, c) for m in taken)]
+            if not cands:
+                return None, f"no other {noun}"
+        if c["near"]:
+            ref = ctx["tray"] if c["near"][0] == "tray" else np.zeros(2)
+            dist = lambda p: float(np.linalg.norm(p["xy"] - ref))
+            return (min if c["near"][1] == "min" else max)(cands, key=dist), ""
+        order = sorted(cands, key=key)
+        if c["rank"] == "min" and c["skill"] != "nut_pocket":       # the smallest: but not a speck of glare
+            order = [p for p in order if p.get("kind") or p.get("lean") or key(p) > SPECK] or order
+        if c["rank"] is None:
+            return order[-1], ""                      # the only one of its kind, or the largest
+        # rank among the parts of this kind that were on the table at the start
+        implied = 3 if c["rank"] == "mid" else 2
+        n = max(implied, c["n_seen"])
+        done = [d for d in clauses if d is not c and d["placed"] and d["kind"] == c["kind"] and not d["all"]]
+        idx = {"min": 0, "max": n - 1, "mid": n // 2}
+        gone = [idx[d["rank"]] for d in done if d["rank"]]
+        left = [i for i in range(n) if i not in gone]
+        want = idx[c["rank"]]
+        if len(gone) == len(done) and want in left and len(order) >= len(left) - 0:
+            pos = left.index(want)
+            pick = order[pos] if c["rank"] != "max" else order[len(order) - (len(left) - pos)]
+            return pick, ""
+        # some parts of this kind are out of sight (or an earlier clause took an unknown one): the extreme of
+        # what is visible, but only if its absolute size does not contradict the word
+        pick = order[0] if c["rank"] == "min" else (order[-1] if c["rank"] == "max" else order[len(order) // 2])
+        cls = _size_class(pick, kind)
+        sizes = KIT_SIZES[kind]
+        bad = (c["rank"] == "min" and cls == sizes[-1]) or (c["rank"] == "max" and cls == sizes[0]) \
+            or (c["rank"] == "mid" and cls in (sizes[0], sizes[-1])) \
+            or (kind == "bolt" and c["rank"] == "min" and cls != "m16")   # the hidden one is usually a leaning M16
+        if bad:
+            return None, f"selected {noun} looks {cls}, which the instruction does not ask for"   # never seat a decoy
+        return pick, ""
+
+    def _plan_tray(self, parts, low, tray, Rf, info, target=None, want=None):
         arm = self.arm
         fyaw = math.atan2(Rf[1, 0], Rf[0, 0])
         cp, cR = arm.camera(LOOK_Q)
-        want = "washer" if "washer" in low else ("nut" if "nut" in low else "bolt")
-        kinds = [k for k in ("bolt", "nut", "washer") if k in low] or [want]
-        # several named kinds ("the bolt and the washer"): take whichever is still out
-        cands = []
-        for k in kinds:
-            sub = [p for p in parts if _is_kind(p, k)]
-            if not sub and len(kinds) == 1:
-                sub = parts          # a leaning or standing bolt can look short and fat from above
-            if sub:
-                cands.append((k, _select(sub, k, low, tray)))
-        if not cands:
-            info["skip"] = "nothing to put in the tray"
-            return None, info
-        want, part = cands[0]
+        if target is not None:       # plan() chose the part its clause names
+            want, part = want or "bolt", target
+        else:
+            want = "washer" if "washer" in low else ("nut" if "nut" in low else "bolt")
+            kinds = [k for k in ("bolt", "nut", "washer") if k in low] or [want]
+            # several named kinds ("the bolt and the washer"): take whichever is still out
+            cands = []
+            for k in kinds:
+                sub = [p for p in parts if _is_kind(p, k)]
+                if not sub and len(kinds) == 1:
+                    sub = parts          # a leaning or standing bolt can look short and fat from above
+                if sub:
+                    cands.append((k, _select(sub, k, low, tray)))
+            if not cands:
+                info["skip"] = "nothing to put in the tray"
+                return None, info
+            want, part = cands[0]
         if part.get("lean"):
             return self._plan_unlean(part, parts, info)
 
@@ -378,10 +522,7 @@ SYNONYMS = [("compartment", "tray"), ("bin", "tray"), ("container", "tray"), ("b
 
 
 def _normalise(text):
-    low = " " + text.lower() + " "
-    for a, b in SYNONYMS:
-        low = re.sub(r"\b" + a + r"(e?s)?\b", b, low)
-    return low.strip()
+    return _normalise_text(text)       # the synonyms now live with the parser (parse.py)
 
 
 PAD_X_HALF = 0.014       # half width of a finger pad across the opening direction
@@ -452,7 +593,10 @@ def _is_flat_nut(p):
     if _is_bolt(p) or p["length"] > 1.25 * max(p["width"], 1e-3):
         return False
     af = _nut_af(p)
-    return p.get("hexness", 0.0) >= 0.024 and 0.0325 <= af <= 0.060
+    # an M36 nut (AF 55 mm) reads 0.015-0.024 in one look out of six; an M33 washer stays under 0.014, and the
+    # edge-standing nuts the 0.024 guards against are all under 45 mm
+    h = p.get("hexness", 0.0)
+    return 0.0325 <= af <= 0.060 and (h >= 0.024 or (af >= 0.050 and h >= 0.0155))
 
 
 def _is_edge_nut(p):
@@ -466,6 +610,76 @@ def _is_edge_nut(p):
     dim = 0.024 < p["length"] < 0.045 and 0.012 <= p.get("hexness", 0.0) < 0.024 \
         and p["length"] <= 1.3 * p["width"]
     return rect or dim
+
+
+COUNTERS = ("nut_tries", "hole_tries", "hole_knocks", "washer_tries", "stand_tries", "lean_tries")
+TRAY_TRIES = 4           # per tray clause, when another clause is still waiting
+STAYED = 0.020           # a part within this of where it lay at the last pick has not been moved (m)
+SPECK = 0.00015          # outline area (m2) under which an unlabelled blob is not a part (an M12 nut is 0.0003)
+LEAN_KEY = 0.060 * 0.018  # size key of the leaning small bolt once it lies on the table
+PLACE_MODES = ("tray", "nut_pocket", "bolt_hole", "lean_hole", "washer_hole", "bolt_standing_tray")
+KIT_SIZES = {"bolt": ("m16", "m24", "m30"), "nut": ("m12", "m16", "m20", "m24", "m30", "m36"),
+             "washer": ("m12", "m16", "m20", "m33")}
+WASHER_OD = {"m12": 0.024, "m16": 0.030, "m20": 0.037, "m33": 0.060}
+
+
+def _keyword_clauses(low):
+    """Fallback when no part-seat pair can be read: one clause per seat word, as the first versions did."""
+    out = []
+    kinds = [k for k in ("bolt", "nut", "washer") if k in low]
+    for seat in sorted((s for s in ("tray", "pocket", "hole") if s in low), key=low.find):
+        kind = {"pocket": "nut", "hole": "bolt"}.get(seat) or (kinds[0] if kinds else None)
+        out.append({"kind": kind, "seat": seat, "rank": None, "size": None, "near": None, "all": False, "other": False,
+                    "standing": False, "over": False, "ref": []})
+    return out
+
+
+def _guess_kind(p):
+    """bolt, nut or washer from the label if the part has one, else from the outline; None when unsure."""
+    if p.get("lean"):
+        return "bolt"
+    if p.get("kind"):
+        return p["kind"]
+    if _is_bolt(p):
+        return "bolt"
+    if _is_flat_nut(p) or _is_edge_nut(p):
+        return "nut"
+    if p["length"] <= 1.25 * max(p["width"], 1e-3):      # round from above: hexagon corners tell nut from washer
+        h = p.get("hexness", 0.0)
+        return "nut" if h >= 0.019 else ("washer" if h <= 0.016 else None)
+    return None
+
+
+def _size_key(p, c):
+    """A number that orders parts of one kind by size (only compared within a kind and a skill)."""
+    if p.get("kind") and p.get("size") and not p.get("lean"):
+        return float(p["size"][1:])
+    if c.get("skill") == "nut_pocket":
+        return _nut_af(p) if _is_flat_nut(p) else p["length"] / 1.08     # an edge-on nut shows corner to corner
+    return p["length"] * max(p["width"], 0.005)
+
+
+def _same_part(key, p, mem, c):
+    """Could this be the part an earlier pick took (mem = its size key and label)? Kit sizes are far enough
+    apart that a neighbour of the same kind never passes."""
+    key0, size0 = mem
+    if size0 is not None and p.get("kind") and p.get("size") and not p.get("lean"):
+        return p["size"] == size0
+    lo, hi = (0.87, 1.15) if c.get("skill") == "nut_pocket" else ((0.6, 1.5) if _is_bolt(p) else (0.72, 1.4))
+    return lo <= key / max(key0, 1e-9) <= hi
+
+
+def _size_class(p, kind):
+    """The kit size a part looks like: its label, else from the outline."""
+    if p.get("kind") == kind and p.get("size") and not p.get("lean"):
+        return p["size"]
+    if kind == "bolt":
+        return _bolt_size(p)
+    if kind == "nut":
+        af = _nut_af(p) if not _is_edge_nut(p) or _is_flat_nut(p) else p["length"] / 1.08
+        return min(NUT_AF, key=lambda s: abs(NUT_AF[s] - af))
+    od = max(p["length"], p["width"])
+    return min(WASHER_OD, key=lambda s: abs(WASHER_OD[s] - od))
 
 
 def _select(parts, want, low, tray):
@@ -489,23 +703,29 @@ def _near_yaw(target, cur, period):
     return cur + ((target - cur + period / 2) % period - period / 2)
 
 
-def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info):
+def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info, target=None):
     """Pick the nut (the biggest roundish part) and drop it into the hex pocket that matches its size."""
     arm = self.arm
     self.nut_tries = getattr(self, "nut_tries", 0) + 1
     if self.nut_tries > 3:
         info["skip"] = "nut: out of tries"
         return None, info
-    round_parts = [p for p in parts if _is_flat_nut(p)]
-    if not round_parts:
-        edge = [p for p in parts if _is_edge_nut(p)]
-        if edge:
+    if target is not None:           # plan() chose the nut its clause names: tip it over first if it stands
+        if not _is_flat_nut(target):
             info["skip"] = "nut on its edge"
-            return _plan_topple(self, max(edge, key=lambda p: p["length"]), fxy, info)
-        info["skip"] = "no nut"
-        return None, info
-    low = info.get("instruction", "")
-    nut = _select(round_parts, "nut", low, fxy)
+            return _plan_topple(self, target, fxy, info)
+        nut = target
+    else:
+        round_parts = [p for p in parts if _is_flat_nut(p)]
+        if not round_parts:
+            edge = [p for p in parts if _is_edge_nut(p)]
+            if edge:
+                info["skip"] = "nut on its edge"
+                return _plan_topple(self, max(edge, key=lambda p: p["length"]), fxy, info)
+            info["skip"] = "no nut"
+            return None, info
+        low = info.get("instruction", "")
+        nut = _select(round_parts, "nut", low, fxy)
     af = _nut_af(nut)
     size = "m24" if af < 0.041 else ("m30" if af < 0.0505 else "m36")
     pocket = fxy + Rf @ POCKETS[size][0]
@@ -564,15 +784,18 @@ def _head_end(arm, part, z):
     return head - FLAT_BIAS, tip - FLAT_BIAS
 
 
-def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info):
+def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     """Pick the named bolt by its shank near the head, turn it tip-down and drop it into its bore."""
     arm = self.arm
     low = info.get("instruction", "")
-    bolts = [p for p in parts if _is_bolt(p)]
-    if not bolts:
-        info["skip"] = "no bolt"
-        return None, info
-    bolt = _select(bolts, "bolt", low, fxy + Rf @ TRAY_OFFSET)
+    if target is not None:           # plan() chose the bolt its clause names (and checked its size word)
+        bolt = target
+    else:
+        bolts = [p for p in parts if _is_bolt(p)]
+        if not bolts:
+            info["skip"] = "no bolt"
+            return None, info
+        bolt = _select(bolts, "bolt", low, fxy + Rf @ TRAY_OFFSET)
     if bolt.get("lean"):
         return self._plan_lean_hole(bolt, parts, fxy, Rf, info)
     L = bolt["length"]
@@ -582,7 +805,8 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info):
     big_words = ("larger", "largest", "longer", "longest", "bigger", "biggest")
     ctx = re.search(r"((?:\w+\s+){0,4})bolts?\b((?:\s+\w+){0,4})", low)
     ctx = ctx.group(0) if ctx else low
-    if (any(w in ctx for w in small_words) and size != "m16") or (any(w in ctx for w in big_words) and size == "m16"):
+    if target is None and ((any(w in ctx for w in small_words) and size != "m16")
+                           or (any(w in ctx for w in big_words) and size == "m16")):
         info["skip"] = f"selected bolt looks {size}, which the instruction does not ask for"  # never seat a decoy
         return None, info
     if getattr(self, "hole_tries", 0) >= 2:
@@ -830,7 +1054,7 @@ WASHER_PLACE_FIX = np.array([-0.0015, 0.0065])   # measured washer landing bias 
 WASHER_BORE = {"m12": "m16", "m16": "m16", "m20": "m16", "m33": "m30"}       # the hole each one lies over
 
 
-def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info):
+def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     """Lay the named washer flat over the mouth of the hole that matches it."""
     arm = self.arm
     low = info.get("instruction", "")
@@ -838,6 +1062,8 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info):
     flat = [p for p in flat if p.get("hexness", 0.0) < 0.022] or flat     # rings, not hexagons
     if any(p.get("kind") for p in parts):
         flat = [p for p in parts if p.get("kind") == "washer"]
+    if target is not None:           # plan() chose the washer its clause names
+        flat = [target]
     if not flat:
         info["skip"] = "no washer"
         return None, info
@@ -845,7 +1071,7 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info):
     if self.washer_tries > 3:
         info["skip"] = "washer: out of tries"
         return None, info
-    w = _select(flat, "washer", low, fxy + Rf @ TRAY_OFFSET)
+    w = target if target is not None else _select(flat, "washer", low, fxy + Rf @ TRAY_OFFSET)
     od = max(w["length"], w["width"])
     size = min(WASHERS, key=lambda t: abs(t[0] - od))[1]
     if w.get("kind") == "washer" and w.get("size") in WASHER_BORE:
@@ -876,11 +1102,13 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info):
     return self._execute(wps, info)
 
 
-def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info):
+def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None):
     """Pick a lying bolt near its tip, turn it head-down and stand it on its head in the tray."""
     arm = self.arm
     low = info.get("instruction", "")
     bolts = [p for p in parts if _is_bolt(p) or (not p.get("kind") and p["length"] > 0.05)]
+    if target is not None:           # plan() chose the bolt its clause names
+        bolts = [target]
     if not bolts:
         info["skip"] = "no bolt"
         return None, info
