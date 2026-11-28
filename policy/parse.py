@@ -1,0 +1,224 @@
+"""Read an instruction into ordered clauses: which part goes to which seat.
+
+parse_instruction("Put the smaller bolt in the hole that matches its size and the nut in its hex pocket.")
+  -> [{"kind": "bolt", "seat": "hole", "rank": "min", ...}, {"kind": "nut", "seat": "pocket", ...}]
+
+A clause is a dict:
+  kind      "bolt" | "nut" | "washer" | None (no noun: "put it in the tray")
+  seat      "tray" | "hole" | "pocket" | "on_bolt" (a washer onto a standing bolt: no skill for it)
+  rank      "min" | "max" | "mid" | None      the smaller / larger / middle one of its kind
+  size      "m16" .. "m36" | None             a size named outright ("the M24 bolt")
+  near      (where, which) | None             where: "tray" | "robot"; which: "min" (nearest) | "max" (farthest)
+  all       True for "both nuts", "the bolts": every part of that kind
+  other     True for "the other bolt": the one an earlier clause did not take
+  standing  True when the part is to stand upright (a bolt on its head in the tray)
+  over      True for a washer laid over a hole
+  ref       kinds named only as landmarks in this clause ("through the washer", "over the standing bolt")
+
+The reading is by words, not by fixed phrases: judged runs use phrasings outside the public pool
+("Seat the smaller bolt in the hole sized for it and drop the nut into the hex pocket sized for it.").
+Seats pair with the part mentions that precede them, so elided verbs ("... and the nut in its pocket"),
+pronouns ("pick up the bolt and place it in the tray") and several parts to one seat ("the bolt and the
+washer in the tray") all work. Position phrases ("the bolt nearer the tray") are folded into one token
+first, so their "tray" is not read as a destination.
+"""
+from __future__ import annotations
+
+import re
+
+SYNONYMS = [("compartment", "tray"), ("bin", "tray"), ("container", "tray"), ("box", "tray"), ("basket", "tray"),
+            ("dish", "tray"), ("recess", "pocket"), ("socket", "pocket"), ("cavity", "pocket"),
+            ("hexagonal", "hex"), ("hexagon", "hex"), ("bore", "hole"), ("opening", "hole"), ("aperture", "hole"),
+            ("screw", "bolt"), ("ring", "washer")]
+
+KINDS = {"bolt": "bolt", "bolts": "bolt", "nut": "nut", "nuts": "nut", "washer": "washer", "washers": "washer"}
+SEATS = {"tray": "tray", "trays": "tray", "hole": "hole", "holes": "hole", "pocket": "pocket", "pockets": "pocket"}
+RANK = {"min": ("smaller", "smallest", "shorter", "shortest", "thinner", "thinnest", "little", "littlest", "tiny",
+                "small", "short", "narrower", "narrowest", "slimmer", "lighter", "lightest"),
+        "max": ("larger", "largest", "longer", "longest", "bigger", "biggest", "thicker", "thickest", "big",
+                "large", "long", "wider", "widest", "fatter", "heavier", "heaviest"),
+        "mid": ("medium", "middle", "mid", "midsized", "intermediate", "median")}
+RANK_OF = {w: r for r, ws in RANK.items() for w in ws}
+# a kind word right after one of these (articles and adjectives skipped) is a landmark, not the part to move
+REF_PREPS = {"through", "over", "onto", "on", "around", "above", "under", "beneath", "below", "matches",
+             "matching", "fits", "for", "than", "like", "beside", "by", "atop", "upon"}
+SKIP_BACK = {"the", "a", "an", "that", "this", "standing", "upright", "lying", "leaning", "same"} | set(RANK_OF)
+PART_WORDS = {"shank", "head", "top", "thread", "threads", "tip", "side", "size", "end", "body", "shaft", "centre", "center"}
+STAND = {"stand", "stands", "standing", "upright", "vertical", "vertically", "erect"}
+_WHERE = r"(tray|robot(?:'s)?(?:\s+base)?|arm|base|fixture|block|gripper|you)"
+_NEAR = re.compile(r"\b(?:nearer|nearest|closer|closest|near|close|next)\s+(?:to\s+)?(?:the\s+)?" + _WHERE + r"\b")
+_FAR = re.compile(r"\b(?:farther|further|farthest|furthest|far)\s+(?:away\s+)?(?:from\s+)?(?:the\s+)?" + _WHERE + r"\b")
+_SIZE = re.compile(r"^m(\d\d)(?:x\d+)?$")
+# sizes given in millimetres: thread or length for a bolt, thread for a nut or washer
+_MM = {"bolt": {16: "m16", 24: "m24", 30: "m30", 50: "m16", 70: "m24", 100: "m30"},
+       "nut": {12: "m12", 16: "m16", 20: "m20", 24: "m24", 30: "m30", 36: "m36"},
+       "washer": {12: "m12", 16: "m16", 20: "m20", 33: "m33"}}
+
+
+def normalise(text):
+    low = " " + str(text).lower() + " "
+    for a, b in SYNONYMS:
+        low = re.sub(r"\b" + a + r"(e?s)?\b", b, low)
+    return low.strip()
+
+
+def _where(word):
+    return "tray" if word.startswith(("tray", "fixture", "block")) else "robot"
+
+
+def _tokens(low):
+    low = _NEAR.sub(lambda m: f" qnear{_where(m.group(1))}min ", low)
+    low = _FAR.sub(lambda m: f" qnear{_where(m.group(1))}max ", low)
+    low = low.replace("on its head", "upright").replace("head down", "upright").replace("head-down", "upright")
+    return re.findall(r"[a-z0-9]+(?:'s)?", low)
+
+
+def _quals(words, kind):
+    """rank / size / other from the words that describe one part mention."""
+    out = {"rank": None, "size": None, "other": False}
+    for j, w in enumerate(words):
+        if w in RANK_OF:
+            r = RANK_OF[w]
+            if j > 0 and words[j - 1] == "second" and r in ("min", "max"):
+                r = "mid"                               # "the second largest bolt" of three
+            if w == "mid" or out["rank"] is None or r == "mid":
+                out["rank"] = r
+        m = _SIZE.match(w)
+        if m:
+            out["size"] = "m" + m.group(1)
+        if w.isdigit() and j + 1 < len(words) and words[j + 1] in ("mm", "millimetre", "millimeter", "millimetres", "millimeters"):
+            out["size"] = _MM.get(kind or "bolt", {}).get(int(w), out["size"])
+        if w.endswith("mm") and w[:-2].isdigit():
+            out["size"] = _MM.get(kind or "bolt", {}).get(int(w[:-2]), out["size"])
+        if w in ("other", "remaining", "second") and not (w == "second" and j + 1 < len(words) and words[j + 1] in RANK_OF):
+            out["other"] = True
+    return out
+
+
+def parse_instruction(text):
+    """Ordered clauses of an instruction (see the module docstring)."""
+    toks = _tokens(normalise(text))
+    clauses, pending, refs = [], [], []
+    boundary, pending_seat, last_seat_at = 0, None, -1
+    seat_spans = []                                    # (clause indices, token index of the seat word)
+    for i, t in enumerate(toks):
+        base = t[:-2] if t.endswith("'s") else t
+        if base in KINDS:
+            kind = KINDS[base]
+            j = i - 1
+            while j >= 0:
+                if toks[j] in SKIP_BACK or _SIZE.match(toks[j]):
+                    j -= 1
+                elif toks[j] == "of" and j >= 1 and toks[j - 1] in PART_WORDS:   # "the shank of the bolt"
+                    j -= 2
+                else:
+                    break
+            is_ref = t.endswith("'s") or (j >= 0 and toks[j] in REF_PREPS)
+            if is_ref:
+                refs.append(kind)
+                boundary = i + 1
+                continue
+            words = toks[max(boundary, i - 7):i]
+            q = _quals(words, kind)
+            near = None
+            k = i + 1                                   # qualifiers that follow the noun
+            while k < len(toks) and k <= i + 5:
+                w = toks[k]
+                if w.startswith("qnear"):
+                    near = ("tray" if "tray" in w else "robot", w[-3:])
+                elif w in ("that", "which", "is", "are", "the", "one", "lying", "sitting", "placed"):
+                    pass
+                elif w in RANK_OF and toks[k - 1] in ("is", "are", "that", "which"):
+                    q["rank"] = RANK_OF[w]
+                else:
+                    break
+                k += 1
+            for w in words:
+                if w.startswith("qnear"):
+                    near = ("tray" if "tray" in w else "robot", w[-3:])
+            # "the bolts", "both nuts": every part of that kind; "the smaller of the two bolts": one of them
+            every = base.endswith("s") and q["rank"] is None and near is None and q["size"] is None
+            pending.append({"kind": kind, "seat": None, "rank": q["rank"], "size": q["size"], "near": near,
+                            "all": bool(every), "other": q["other"], "standing": False, "over": False, "ref": [],
+                            "_at": i})
+            boundary = i + 1
+        elif base in SEATS:
+            seat = SEATS[base]
+            j = i - 1
+            while j >= 0 and (toks[j] in ("the", "its", "their", "a", "matching", "own", "correct", "right", "hex",
+                                          "proper", "corresponding", "mouth", "of") or toks[j].endswith("'s")
+                              or _SIZE.match(toks[j]) or toks[j] in RANK_OF):
+                if toks[j] == "hex" and seat == "hole":
+                    seat = "pocket"                     # "the hex hole"
+                j -= 1
+            over = j >= 0 and toks[j] in ("over", "atop", "across", "above", "covering") and seat == "hole"
+            if pending:
+                idx = []
+                for m in pending:
+                    m["seat"], m["over"] = seat, bool(over)
+                    m["ref"] = list(refs)
+                    m["_seat_at"] = i
+                    clauses.append(m); idx.append(len(clauses) - 1)
+                seat_spans.append((idx, i))
+                pending, refs = [], []
+            elif not clauses and pending_seat is None:
+                pending_seat = (seat, i)                # the seat is named before the part
+            last_seat_at = i
+            boundary = i + 1
+    if pending:
+        if pending_seat is not None:                    # "into the tray goes the bolt"
+            for m in pending:
+                m["seat"] = pending_seat[0]
+                clauses.append(m)
+            seat_spans.append(([len(clauses) - k - 1 for k in range(len(pending))], pending_seat[1]))
+        elif refs and all(m["kind"] == "washer" for m in pending) and "bolt" in refs:
+            for m in pending:                           # "slide the washer over the standing bolt"
+                m["seat"], m["ref"] = "on_bolt", list(refs)
+                clauses.append(m)
+    elif pending_seat is not None and not clauses:
+        clauses.append({"kind": None, "seat": pending_seat[0], "rank": None, "size": None, "near": None, "all": False,
+                        "other": False, "standing": False, "over": False, "ref": list(refs), "_at": pending_seat[1]})
+        seat_spans.append(([0], pending_seat[1]))
+    # standing: the words between the previous seat and a little past this one
+    prev_end = 0
+    for n, (idx, at) in enumerate(seat_spans):
+        nxt = seat_spans[n + 1][1] if n + 1 < len(seat_spans) else len(toks)
+        first_next = min([clauses[c]["_at"] for c in seat_spans[n + 1][0]] + [nxt]) if n + 1 < len(seat_spans) else len(toks)
+        seg = toks[prev_end:min(first_next, at + 8)]
+        if any(w in STAND for w in seg):
+            for c in idx:
+                clauses[c]["standing"] = clauses[c]["kind"] in ("bolt", None) and clauses[c]["seat"] == "tray"
+        prev_end = at + 1
+    out = []
+    for c in clauses:
+        c.pop("_at", None)
+        if c["kind"] == "nut" and c["seat"] == "hole" and not c["over"]:
+            c["seat"] = "pocket"                        # "the hexagonal hole"
+        if c["kind"] != "washer":
+            c["over"] = False
+        if not any(c == d for d in out):                # "put the nut in the nut pocket": one seat, one part twice
+            out.append(c)
+    for c in out:
+        c.pop("_seat_at", None)
+    # a bolt that goes "through the washer" into a hole needs the washer over that hole first
+    for n, c in enumerate(out):
+        if c["kind"] == "bolt" and c["seat"] == "hole" and "washer" in c["ref"] \
+                and not any(d["kind"] == "washer" and d["seat"] == "hole" for d in out):
+            out.insert(n, {"kind": "washer", "seat": "hole", "rank": None, "size": None, "near": None, "all": False,
+                           "other": False, "standing": False, "over": True, "ref": ["bolt"]})
+            break
+    return out
+
+
+def clause_skill(c):
+    """Which planner skill carries out a clause, or None when there is none (then nothing is moved)."""
+    kind, seat = c["kind"], c["seat"]
+    if seat == "tray":
+        return "standing_tray" if c.get("standing") and kind in ("bolt", None) else "tray"
+    if seat == "pocket":
+        return "nut_pocket" if kind in ("nut", None) else None
+    if seat == "hole":
+        if kind == "washer":
+            return "washer_hole"
+        return "bolt_hole" if kind in ("bolt", None) else None
+    return None
