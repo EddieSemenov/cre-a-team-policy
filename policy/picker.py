@@ -297,7 +297,8 @@ class Planner:
         if c["skill"] == "nut_pocket":
             nuts = [p for p in free if _is_flat_nut(p) or _is_edge_nut(p)]
             sure = [p for p in nuts if not _is_dim_nut(p)]
-            return nuts if wide or not sure else sure
+            need = 3 if c["rank"] == "mid" else (2 if c["rank"] or c["other"] else 1)   # nuts the wording implies
+            return nuts if wide or len(sure) < need else sure
         if c["skill"] == "washer_hole":
             flat = [p for p in free if not _is_bolt(p) and p["length"] < 1.45 * max(p["width"], 1e-3)]
             flat = [p for p in flat if p.get("hexness", 0.0) < 0.022] or flat     # rings, not hexagons
@@ -624,11 +625,12 @@ def _is_edge_nut(p):
 
 
 def _is_big_edge_nut(p):
-    """The M36 nut on one flat: 43-70 by 33-46 mm from above with strong corners (19 of its 24 looks in the
-    data; 4 of 34 M30 edge nuts, no washer, no flat nut)."""
+    """The M36 nut on one flat: 50-70 by 33-46 mm from above with strong corners (15 of its 24 looks in the
+    data; 4 of 34 M30 edge nuts, no washer, no flat nut). Under 50 mm long it cannot be told from a flat
+    M24 nut seen from a low angle (43-48 by 36-39 mm at the far side of the table)."""
     if p.get("kind") or _is_bolt(p):
         return False
-    return 0.043 <= p["length"] <= 0.070 and 0.033 <= p["width"] <= 0.046 \
+    return 0.050 <= p["length"] <= 0.070 and 0.033 <= p["width"] <= 0.046 \
         and p["length"] >= 1.15 * p["width"] and p.get("hexness", 0.0) >= 0.030
 
 
