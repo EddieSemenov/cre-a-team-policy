@@ -200,6 +200,8 @@ class Planner:
         low = _normalise(instruction)
         info["instruction"] = low
         free = [p for p in parts if not on_fixture(p)]
+        for p in free:                       # an M24 or M30 on its head against the block: a bolt, not a nut
+            _mark_big_leaner(p, fxy, Rf, cp, cR, arm.cam_fovy)
         # a small bolt leaning on the block is invisible to find_parts: add it as a part of its own when
         # the instruction names more bolts than the camera found, and let the bolt skills pull it off
         clauses = self._clauses(instruction, low)
@@ -257,7 +259,7 @@ class Planner:
                 out["seen"], out["skips"] = seen, skips
                 if out["mode"] in PLACE_MODES:          # a pick-and-place: remember what was taken (see _settle_pending)
                     self.pending = {"clause": clauses.index(c), "held": None,
-                                    "key": LEAN_KEY if target.get("lean") else _size_key(target, c),
+                                    "key": _size_key(target, c),
                                     "size": target.get("size") if target.get("kind") else None,
                                     "count": len(self._cands(c, ctx, wide=True)),
                                     "others": [np.array(p["xy"], float) for p in parts if p is not target]}
@@ -545,10 +547,49 @@ LEAN_THETA = math.radians(33.5)
 LEAN_AXIS_OUT = 0.018
 LEAN_CENTRE_Z = 0.0315
 LEAN_PULL = 0.085        # how far from the face the bolt is laid down
+# A leaning M24 / M30 (60 look scenes with truth): 30-36 deg from vertical, tip on the face just under the
+# block top, head centre on the table 56 / 73 mm out from the face (true frame; the estimated frame reads
+# 4 mm less). From above it is a blob 28-44 x 13-38 mm (M24) or 49-72 x 29-54 mm (M30) whose extent out
+# from the face starts at 32-61 mm and ends at 62-73 mm (M24) or 75-98 mm (M30), centred on the head along
+# the face within 5 mm (M24) and 4 mm to one side (M30).
+LEAN_HEAD_OUT = {"m16": LEAN_GRIP_OUT, "m24": 0.052, "m30": 0.069}
+LEAN_LYING_KEY = {"m16": 0.060 * 0.018, "m24": 0.083 * 0.033, "m30": 0.118 * 0.033}   # size keys once lying
+LEAN_BIG_TRIES = 3
+LEAN_SOLID = 0.90        # what shows of a leaning bolt is the underside of its head: a solid, convex blob
 LEAN_TILT = math.radians(25.0)
 COMPARE_WORDS = ("smaller", "smallest", "shorter", "shortest", "thinner", "little", "larger", "largest", "longer",
                  "longest", "bigger", "biggest", "nearer", "nearest", "closer", "closest", "farther", "further",
                  "farthest", "furthest", "two bolts", "both bolts", "other bolt")
+
+
+def _mark_big_leaner(p, fxy, Rf, cp, cR, fovy):
+    """Mark a blob as an M24 or M30 bolt leaning on the block's lean face (see LEAN_HEAD_OUT), from where
+    its outline lies in the fixture frame. A flat nut or washer in the same strip shows its hole, or a
+    crescent when the block hides half of it."""
+    if p.get("kind") or p.get("lean") or len(p.get("uv", ())) < 12:
+        return False
+    if p["length"] >= 2.1 * max(p["width"], 1e-3) or not 0.026 <= p["length"] <= 0.078:
+        return False                                     # a slender blob is a lying bolt
+    L = (P.to_plane(cp, cR, fovy, p["uv"], 0.012)[:, :2] - fxy) @ Rf
+    x0, x1, y0, y1 = L[:, 0].min(), L[:, 0].max(), L[:, 1].min(), L[:, 1].max()
+    out0, out1 = x0 - LEAN_FACE_X, x1 - LEAN_FACE_X
+    if not (0.024 <= out0 <= 0.062 and 0.056 <= out1 <= 0.102 and y1 - y0 <= 0.072
+            and abs(0.5 * (y0 + y1)) <= FOOT_HALF[1] - 0.010):
+        return False
+    uv = np.asarray(p["uv"], int)
+    u0, v0 = uv.min(0) - 1
+    blob = np.zeros((uv[:, 1].max() - v0 + 2, uv[:, 0].max() - u0 + 2), np.uint8)
+    blob[uv[:, 1] - v0, uv[:, 0] - u0] = 1
+    cnts, hier = cv2.findContours(blob, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    if hier is not None and any(h[3] >= 0 for h in hier[0]):
+        return False                                     # a ring: a nut or washer lying there
+    hull = cv2.contourArea(cv2.convexHull(max(cnts, key=len)))
+    if hull <= 0 or len(uv) < LEAN_SOLID * hull:
+        return False                                     # a crescent: a ring half hidden by the block
+    size = "m30" if (out1 >= 0.074 or p["length"] >= 0.047) else "m24"
+    p.update(lean=True, lean_size=size, lean_y=float(0.5 * (y0 + y1)) + (0.004 if size == "m30" else 0.0),
+             fix=(fxy, Rf))
+    return True
 
 
 def _bolts_named(low):
@@ -579,6 +620,8 @@ def _is_kind(p, kind):
 
 
 def _bolt_size(p):
+    if p.get("lean"):
+        return p.get("lean_size", "m16")
     if p.get("size") in BOLTS:
         return p["size"]
     L = p["length"]
@@ -651,7 +694,6 @@ COUNTERS = ("nut_tries", "hole_tries", "hole_knocks", "washer_tries", "stand_tri
 TRAY_TRIES = 4           # per tray clause, when another clause is still waiting
 STAYED = 0.020           # a part within this of where it lay at the last pick has not been moved (m)
 SPECK = 0.00015          # outline area (m2) under which an unlabelled blob is not a part (an M12 nut is 0.0003)
-LEAN_KEY = 0.060 * 0.018  # size key of the leaning small bolt once it lies on the table
 PLACE_MODES = ("tray", "nut_pocket", "bolt_hole", "lean_hole", "washer_hole", "bolt_standing_tray")
 KIT_SIZES = {"bolt": ("m16", "m24", "m30"), "nut": ("m12", "m16", "m20", "m24", "m30", "m36"),
              "washer": ("m12", "m16", "m20", "m33")}
@@ -689,6 +731,8 @@ def _size_key(p, c):
     """A number that orders parts of one kind by size (only compared within a kind and a skill)."""
     if p.get("kind") and p.get("size") and not p.get("lean"):
         return float(p["size"][1:])
+    if p.get("lean"):                      # a leaning bolt: what it will measure once it lies on the table
+        return LEAN_LYING_KEY[p.get("lean_size", "m16")]
     if c.get("skill") == "nut_pocket":
         return _nut_af(p) if _is_flat_nut(p) else _edge_af(p)
     return p["length"] * max(p["width"], 0.005)
@@ -831,6 +875,8 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
             info["skip"] = "no bolt"
             return None, info
         bolt = _select(bolts, "bolt", low, fxy + Rf @ TRAY_OFFSET)
+    if bolt.get("lean") and bolt.get("lean_size", "m16") != "m16":
+        return self._plan_unlean(bolt, parts, info)      # laid down first, then taken as a lying bolt
     if bolt.get("lean"):
         return self._plan_lean_hole(bolt, parts, fxy, Rf, info)
     L = bolt["length"]
@@ -1039,9 +1085,13 @@ def _plan_unlean(self, part, parts, info):
     tipping point and let go. The next look finds it lying."""
     arm = self.arm
     self.lean_tries = getattr(self, "lean_tries", 0) + 1
+    size = part.get("lean_size", "m16")
+    if size != "m16" and self.lean_tries > LEAN_BIG_TRIES:
+        info["skip"] = "leaning bolt: out of tries"
+        return None, info
     fxy, Rf = part["fix"]
     n, t = Rf[:, 0], Rf[:, 1]                    # out of the face, along the face
-    xy = fxy + Rf @ np.array([LEAN_FACE_X + LEAN_GRIP_OUT, part["lean_y"]])
+    xy = fxy + Rf @ np.array([LEAN_FACE_X + LEAN_HEAD_OUT[size], part["lean_y"]])
     others = [p for p in parts if not p.get("lean")]
     def room(c):                                  # clearance of a put-down point from everything seen
         return min([np.linalg.norm(p["xy"] - c) - 0.5 * p["length"] for p in others] or [1.0])
@@ -1060,7 +1110,7 @@ def _plan_unlean(self, part, parts, info):
     Rt = (np.eye(3) + math.sin(a) * K + (1 - math.cos(a)) * K @ K) @ Rg
     gz = 0.136
     look_p, look_R = arm.tip(LOOK_Q)
-    info.update(mode="unlean", lean=(xy.round(3).tolist(), put.round(3).tolist()))
+    info.update(mode="unlean", lean=(xy.round(3).tolist(), put.round(3).tolist()), lean_size=size)
     for tilt in (Rt, Rg):
         wps = [
             (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
