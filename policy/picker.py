@@ -298,7 +298,7 @@ class Planner:
                 # as the guessed ones are fewer than the wording implies or none of them has the named size.
                 need = 3 if c["rank"] == "mid" else (2 if c["rank"] or c["other"] else 1)
                 sized = not c["size"] or any(_size_class(p, kind) == c["size"] for p in out)
-                if len(out) < need or not sized:
+                if wide or len(out) < need or not sized:      # (the count of what is left must not flicker)
                     out = [p for p in pool if not _is_bolt(p) and not p.get("lean") and not _surely(p, other)
                            and p["length"] * max(p["width"], 0.005) > SPECK]
             if not out:
@@ -339,16 +339,17 @@ class Planner:
             c["placed"] = True
 
     def _choose(self, c, clauses, ctx):
-        """The part a clause means (_choose_words). A single tray clause never ends in a refusal: when its
-        words cannot be matched to what is seen (a size that reads one class off, a rank word with one part
-        out of sight) it falls back on the plain rule of the versions before the clause logic, the smallest,
-        nearest or largest part of the kind, which is what made those tasks work."""
+        """The part a clause means (_choose_words). A single tray clause for a nut or a washer never ends in
+        a refusal: when its words cannot be matched to what is seen (a size that reads one class off, a rank
+        word with one part out of sight) it falls back on the plain rule of the versions before the clause
+        logic, the smallest, nearest or largest flat part. Bolts keep the refusal: with one bolt out of sight
+        the visible one is the decoy as often as not (farm, c_bolt24_tray_d30)."""
         pick, why = self._choose_words(c, clauses, ctx)
-        if pick is None and ctx["single"] and c["skill"] == "tray" and c["mem"] is None and not c["placed"]:
-            kind = c["kind"] or "bolt"
-            pool = self._cands(c, ctx) or [p for p in ctx["parts"] if _is_kind(p, kind)] or list(ctx["parts"])
+        if pick is None and ctx["single"] and c["skill"] == "tray" and c["mem"] is None and not c["placed"] \
+                and c["kind"] in ("nut", "washer"):
+            pool = self._cands(c, ctx) or [p for p in ctx["parts"] if not _is_bolt(p)]
             if pool:
-                return _select(pool, kind, ctx.get("low", ""), ctx["tray"]), ""
+                return _select(pool, c["kind"], ctx.get("low", ""), ctx["tray"]), ""
         return pick, why
 
     def _choose_words(self, c, clauses, ctx):
