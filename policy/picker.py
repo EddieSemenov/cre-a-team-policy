@@ -27,6 +27,7 @@ FLANGE_STEP = 0.014    # m per 50 ms step = 0.32 m/s at the flange; the protecti
 LOOK_SETTLE = 4
 OPEN, CLOSED = 1.0, 0.0
 GRIP_HELD_MIN = 0.108  # measured gripper opening above which something is held
+USE_GRIP_CHECK = False   # ablation A: False = the v11 grasp check from the wrist image only
 HELD_MIN = 34           # finger gap (px) above which something is held: empty 25, held 46+ (calibrated)
 PAD_C = 0.081          # pad centre below the TCP along the approach axis
 PAD_HALF = 0.033
@@ -147,7 +148,7 @@ class Planner:
         (a 16 mm shank) ~0.2. Without it, fall back on the finger gap in the wrist view, which shadows
         can fool."""
         self.last_check = {"grip": grip}
-        if grip is not None and 0.0 <= float(grip) <= 1.0:
+        if USE_GRIP_CHECK and grip is not None and 0.0 <= float(grip) <= 1.0:
             return float(grip) > GRIP_HELD_MIN
         g = P.finger_gap(rgb)
         self.last_check["gap"] = g
