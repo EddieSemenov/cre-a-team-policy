@@ -50,6 +50,7 @@ def find_parts(rgb, cam_pos, cam_R, fovy, z_part=0.015, min_px=25):
     m[205:, 420:515] = 0
     m[300:, :] = 0
     m[200:, 260:420] = 0
+    m[145:220, 285:375] = 0  # see-through reflection that sits here in every look image
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     n, lab, stats, cent = cv2.connectedComponentsWithStats(m)
     parts = []
@@ -60,7 +61,7 @@ def find_parts(rgb, cam_pos, cam_R, fovy, z_part=0.015, min_px=25):
         P = to_plane(cam_pos, cam_R, fovy, np.stack([xs, ys], 1), z_part)[:, :2]
         # only parts on the table in front of the robot
         c = P.mean(0)
-        if not (0.25 < c[0] < 1.1 and -0.7 < c[1] < 0.7):
+        if not (0.42 < c[0] < 1.1 and -0.7 < c[1] < 0.7):
             continue
         C = np.cov((P - c).T) if len(P) > 2 else np.eye(2) * 1e-6
         w, V = np.linalg.eigh(C)
@@ -68,8 +69,18 @@ def find_parts(rgb, cam_pos, cam_R, fovy, z_part=0.015, min_px=25):
         proj = (P - c) @ axis
         length = proj.max() - proj.min()
         width = np.ptp((P - c) @ V[:, 0])
-        parts.append({"xy": c, "axis": axis, "length": float(length), "width": float(width),
-                      "area_m2": float(len(P)) , "px": int(len(xs))})
+        # hexagon phase: boundary radius modulates 6-fold, peaks at the corners
+        blob = (lab == k).astype(np.uint8)
+        cnts, _ = cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        hex_corner = None
+        if cnts:
+            b = max(cnts, key=len).reshape(-1, 2).astype(float)
+            B = to_plane(cam_pos, cam_R, fovy, b, z_part)[:, :2] - c
+            th = np.arctan2(B[:, 1], B[:, 0]); r = np.hypot(B[:, 0], B[:, 1])
+            z6 = np.sum((r - r.mean()) * np.exp(6j * th))
+            hex_corner = float(np.angle(z6) / 6)
+        parts.append({"hex_corner": hex_corner, "xy": c, "axis": axis, "length": float(length), "width": float(width),
+                      "area_m2": float(len(P)) , "px": int(len(xs)), "uv": np.stack([xs, ys], 1)})
     parts.sort(key=lambda p: -p["length"] * max(p["width"], 0.005))
     return parts, cyan
 

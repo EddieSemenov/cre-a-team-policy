@@ -30,7 +30,11 @@ PAD_HALF = 0.033
 HOVER = 0.20
 TRAY_DROP = 0.145      # TCP height over the tray floor when releasing
 TRAY_OFFSET = np.array([-0.0735, 0.0])
-FIX_BIAS = np.array([-0.0133, -0.0121])  # tray centre in the fixture frame (m)
+FIX_BIAS = np.array([-0.0133, -0.0121])
+# fixture-frame seat positions (m), from assets/fixture/fixture_v3.json
+POCKETS = {"m24": (np.array([0.07735, -0.0825]), 0.041), "m30": (np.array([0.07735, 0.0775]), 0.051),
+           "m36": (np.array([0.07735, -0.005]), 0.060)}
+BLOCK_TOP = 0.115  # tray centre in the fixture frame (m)
 
 def _decode(b64: str) -> np.ndarray:
     buf = np.frombuffer(base64.b64decode(b64), np.uint8)
@@ -106,41 +110,75 @@ class Planner:
         parts, cyan = P.find_parts(rgb, cp, cR, arm.cam_fovy, z_part=0.012)
         fix = P.find_fixture_pose(cyan, cp, cR, arm.cam_fovy)
         info = {"want": want, "parts": len(parts), "fixture": fix}
-        if not parts or fix is None:
+        if fix is None:
             return None, info
-        part = parts[0]
+        fxy, fyaw = fix
+        fxy = fxy - FIX_BIAS  # the block's walls and top push the projected footprint away from the camera
+        c, s = math.cos(fyaw), math.sin(fyaw)
+        Rf = np.array([[c, -s], [s, c]])
+        tray = fxy + Rf @ TRAY_OFFSET
+        # ignore anything already lying in the tray
+        parts = [p for p in parts if not (abs((Rf.T @ (p["xy"] - tray))[0]) < 0.07 and abs((Rf.T @ (p["xy"] - tray))[1]) < 0.13)]
+        info["parts"] = len(parts)
+        if not parts:
+            return None, info
+        low = instruction.lower()
+        if "pocket" in low and "tray" not in low:
+            info["instruction"] = low
+            return self._plan_nut_pocket(parts, fxy, fyaw, Rf, info)
+        if "tray" not in low:
+            info["skip"] = "no tray in instruction"
+            return None, info
+        part = _select(parts, want, low, tray)
         xy, axis = part["xy"], part["axis"]
+        L = part["length"]
+        pose = "flat"
+        if want == "bolt":
+            pose = "lying" if L >= 0.108 else ("standing" if L >= 0.083 else "leaning")
+        if pose in ("standing", "leaning"):
+            # the visible pixels sit well above the table: re-project them at mid height
+            zmid = 0.06 if pose == "standing" else 0.045
+            xy = P.to_plane(cp, cR, arm.cam_fovy, part["uv"], zmid)[:, :2].mean(0)
+        info["pose"] = pose
         info["part"] = (xy.round(3).tolist(), round(part["length"], 3), round(part["width"], 3))
         # finger-open direction across the part's long axis; pick the sign nearest the current wrist
         yaw = math.atan2(axis[1], axis[0]) + math.pi / 2
         _, Rl = arm.tip(LOOK_Q)
         cur = math.atan2(Rl[1, 1], Rl[0, 1])
         yaw = cur + ((yaw - cur + math.pi / 2) % math.pi - math.pi / 2)
-        if want == "washer" or part["length"] < 0.07:
+        if pose == "standing":
+            grasp_z = 0.045 + PAD_C + PAD_HALF   # pads around the upper shank
+        elif pose == "leaning":
+            grasp_z = 0.012 + PAD_C + PAD_HALF
+        elif want == "washer" or part["length"] < 0.07:
             grasp_z = 0.0015 + PAD_C + PAD_HALF
         else:
             grasp_z = 0.003 + PAD_C + PAD_HALF
-        fxy, fyaw = fix
-        fxy = fxy - FIX_BIAS  # the block's walls and top push the projected footprint away from the camera
-        c, s = math.cos(fyaw), math.sin(fyaw)
-        tray = fxy + np.array([[c, -s], [s, c]]) @ TRAY_OFFSET
         info["tray"] = tray.round(3).tolist()
         Rg = _down(yaw)
         # drop yaw: lay a bolt along the tray's long side (fixture y)
         dyaw = fyaw
         dyaw = cur + ((dyaw - cur + math.pi / 2) % math.pi - math.pi / 2)
         Rd = _down(dyaw)
+        carry = 0.36 if pose == "standing" else HOVER + 0.05
+        drop = 0.20 if pose == "standing" else TRAY_DROP
+        look_p, look_R = arm.tip(LOOK_Q)
         wps = [  # (position, rotation, gripper, speed, hold steps)
             (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
             (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
             (np.r_[xy, grasp_z], Rg, OPEN, SLOW_D, 2),
             (np.r_[xy, grasp_z], Rg, CLOSED, SLOW_D, 14),
-            (np.r_[xy, HOVER + 0.05], Rg, CLOSED, SLOW_D * 1.5, 0),
-            (np.r_[tray, HOVER + 0.05], Rd, CLOSED, MAX_D, 0),
-            (np.r_[tray, TRAY_DROP], Rd, CLOSED, SLOW_D * 1.5, 2),
-            (np.r_[tray, TRAY_DROP], Rd, OPEN, SLOW_D, 14),
-            (np.r_[tray, HOVER + 0.05], Rd, OPEN, MAX_D, 0),
+            (np.r_[xy, carry], Rg, CLOSED, SLOW_D * 1.5, 0),
+            (np.r_[tray, carry], Rd, CLOSED, MAX_D, 0),
+            (np.r_[tray, drop], Rd, CLOSED, SLOW_D * 1.5, 2),
+            (np.r_[tray, drop], Rd, OPEN, SLOW_D, 14),
+            (np.r_[tray, carry], Rd, OPEN, MAX_D, 0),
+            (look_p, look_R, OPEN, MAX_D, 0),
         ]
+        return self._execute(wps, info)
+
+    def _execute(self, wps, info):
+        arm = self.arm
         q, qs, grips = LOOK_Q.copy(), [], []
         g = OPEN
         pos0, R0 = arm.tip(q)
@@ -154,7 +192,86 @@ class Planner:
             g = grip
             qs += [q] * hold; grips += [g] * hold
             pos0, R0 = pos, R
+        # finish exactly on the look pose and let the arm settle, ready to look again
+        tail = _interp(q, LOOK_Q, MAX_D) if np.abs(q - LOOK_Q).max() > 1e-9 else []
+        qs += tail + [LOOK_Q] * 4; grips += [OPEN] * (len(tail) + 4)
         return self._to_actions(LOOK_Q, qs, grips), info
+
+
+def _is_bolt(p):
+    return p["length"] >= 1.6 * max(p["width"], 1e-3) or p["length"] >= 0.075
+
+
+def _select(parts, want, low, tray):
+    """Pick the part the instruction names: its kind, then size or position words."""
+    if want == "bolt":
+        cands = [p for p in parts if _is_bolt(p)] or parts
+    else:
+        cands = [p for p in parts if not _is_bolt(p)] or parts
+    size = lambda p: p["length"] * max(p["width"], 0.005)
+    # only size/position words attached to this part's noun count ("the smaller bolt", "the nut nearer the tray")
+    m = re.search(r"((?:\w+\s+){0,4})" + want + r"s?\b((?:\s+\w+){0,4})", low)
+    low = (m.group(1) + " " + want + " " + m.group(2)) if m else ""
+    if any(w in low for w in ("nearer the tray", "closer to the tray", "nearest the tray", "closest to the tray")):
+        return min(cands, key=lambda p: np.linalg.norm(p["xy"] - tray))
+    if any(w in low for w in ("farther from the tray", "further from the tray", "farthest", "furthest")):
+        return max(cands, key=lambda p: np.linalg.norm(p["xy"] - tray))
+    if any(w in low for w in ("smaller", "smallest", "shorter", "shortest", "thinner", "little")):
+        big = [p for p in cands if size(p) > 0.0004] or cands   # ignore specks
+        return min(big, key=size)
+    return max(cands, key=size)
+
+
+def _near_yaw(target, cur, period):
+    return cur + ((target - cur + period / 2) % period - period / 2)
+
+
+def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info):
+    """Pick the nut (the biggest roundish part) and drop it into the hex pocket that matches its size."""
+    arm = self.arm
+    round_parts = [p for p in parts if p["length"] < 1.45 * max(p["width"], 1e-3) and p["length"] > 0.03]
+    if not round_parts:
+        info["skip"] = "no nut"
+        return None, info
+    low = info.get("instruction", "")
+    nut = _select(round_parts, "nut", low, fxy)
+    af = min(nut["length"], nut["width"])
+    size = "m24" if af < 0.041 else ("m30" if af < 0.0505 else "m36")
+    pocket = fxy + Rf @ POCKETS[size][0]
+    info.update(mode="nut_pocket", nut=(nut["xy"].round(3).tolist(), round(af, 3)), size=size,
+                pocket=pocket.round(3).tolist())
+    _, Rl = arm.tip(LOOK_Q)
+    cur = math.atan2(Rl[1, 1], Rl[0, 1])
+    # close the pads on two opposite flats: finger-open axis along a flat normal (corner + 30 deg)
+    if nut.get("hex_corner") is not None:
+        gyaw = _near_yaw(nut["hex_corner"] + math.pi / 6, cur, math.pi / 3)
+    else:
+        ax = nut["axis"]
+        gyaw = _near_yaw(math.atan2(ax[1], ax[0]) + math.pi / 2, cur, math.pi)
+    # pocket flats face the fixture's +-y: finger-open axis along fixture y, nearest of the 60 deg options
+    pyaw = _near_yaw(fyaw + math.pi / 2, gyaw, math.pi / 3)
+    grasp_z = 0.134   # pads close just above the table instead of pressing into it
+    release_z = BLOCK_TOP + 0.004 + (0.0015 + PAD_C + PAD_HALF)   # nut bottom just above the pocket mouth
+    xy = nut["xy"] - np.array([0.0038, 0.0017])  # measured bias of the blob centre for a flat nut
+    Rg, Rp = _down(gyaw), _down(pyaw)
+    look_p, look_R = arm.tip(LOOK_Q)
+    wps = [
+        (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
+        (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
+        (np.r_[xy, grasp_z], Rg, OPEN, SLOW_D, 2),
+        (np.r_[xy, grasp_z], Rg, CLOSED, SLOW_D, 16),
+        (np.r_[xy, release_z + 0.08], Rg, CLOSED, SLOW_D * 1.5, 0),
+        (np.r_[pocket, release_z + 0.08], Rp, CLOSED, MAX_D, 0),
+        (np.r_[pocket, release_z], Rp, CLOSED, SLOW_D, 6),
+        (np.r_[pocket, release_z], Rp, OPEN, SLOW_D, 14),
+        (np.r_[pocket, release_z + 0.08], Rp, OPEN, MAX_D, 0),
+        (look_p, look_R, OPEN, MAX_D, 0),
+    ]
+    return self._execute(wps, info)
+
+
+Planner._plan_nut_pocket = _plan_nut_pocket
+
 
 def _wrap(d):
     return (d + math.pi) % (2 * math.pi) - math.pi
