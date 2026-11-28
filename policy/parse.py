@@ -156,6 +156,8 @@ def parse_instruction(text):
                 idx = []
                 for m in pending:
                     m["seat"], m["over"] = seat, bool(over)
+                    if seat == "pocket" and m["kind"] == "bolt" and len(pending) > 1:
+                        m["seat"] = "hole"              # "the bolt and the nut in their pockets": each to its own kind of seat
                     m["ref"] = list(refs)
                     m["_seat_at"] = i
                     clauses.append(m); idx.append(len(clauses) - 1)
@@ -174,6 +176,20 @@ def parse_instruction(text):
         elif refs and all(m["kind"] == "washer" for m in pending) and "bolt" in refs:
             for m in pending:                           # "slide the washer over the standing bolt"
                 m["seat"], m["ref"] = "on_bolt", list(refs)
+                clauses.append(m)
+        elif not any(w in STAND for w in toks):
+            # A part named with no seat of its own, after the last seat word or with none in the sentence
+            # ("... and put the bolt through it", "then the nut", "and the washer too", "seat the bolt and
+            # the nut"). The versions before the clause logic ran one skill per kind and seat word and so
+            # did these; dropping the part loses the second goal. It goes to the tray if the part before it
+            # did, else to the seat its kind has on the fixture.
+            last = clauses[-1]["seat"] if clauses else None
+            natural = {"bolt": "hole", "nut": "pocket"}
+            for m in pending:
+                seat = "tray" if last == "tray" else natural.get(m["kind"])
+                if seat is None:
+                    continue
+                m["seat"], m["ref"] = seat, list(refs)
                 clauses.append(m)
     elif pending_seat is not None and not clauses:
         clauses.append({"kind": None, "seat": pending_seat[0], "rank": None, "size": None, "near": None, "all": False,
@@ -201,6 +217,12 @@ def parse_instruction(text):
     for c in out:
         c.pop("_seat_at", None)
     # a bolt that goes "through the washer" into a hole needs the washer over that hole first
+    for n, c in enumerate(out):
+        if c["kind"] == "bolt" and c["seat"] == "hole" and ("washer" in c["ref"] or len(out) == 2):
+            later = [d for d in out[n + 1:] if d["kind"] == "washer" and d["seat"] == "hole"]
+            if later:
+                out.remove(later[0]); out.insert(n, later[0])
+            break
     for n, c in enumerate(out):
         if c["kind"] == "bolt" and c["seat"] == "hole" and "washer" in c["ref"] \
                 and not any(d["kind"] == "washer" and d["seat"] == "hole" for d in out):
