@@ -95,11 +95,67 @@ def find_parts(rgb, cam_pos, cam_R, fovy, z_part=0.015, min_px=25):
     for k in range(1, n):
         if stats[k, cv2.CC_STAT_AREA] < min_px:
             continue
-        part = blob_part((lab == k).astype(np.uint8), cam_pos, cam_R, fovy, z_part)
+        blob = (lab == k).astype(np.uint8)
+        part = blob_part(blob, cam_pos, cam_R, fovy, z_part)
         if part is not None:
-            parts.append(part)
+            parts.append((part, blob))
+    parts = _join_fragments(parts, cam_pos, cam_R, fovy, z_part)
     parts.sort(key=lambda p: -p["length"] * max(p["width"], 0.005))
     return parts, cyan
+
+
+JOIN_GAP = np.ones((9, 9), np.uint8)   # pieces of one bolt lie within four pixels of each other
+BOLT_MAX = 0.135                       # no kit bolt is longer than this from above (m)
+BOLT_HEAD = 0.056                      # nor wider (the M30 head, seen from a low angle)
+
+
+def _end_widths(P2, axis):
+    """Width of a blob (points on the table plane) in its two end quarters along the axis."""
+    c = P2.mean(0)
+    pr, pe = (P2 - c) @ axis, (P2 - c) @ np.array([-axis[1], axis[0]])
+    lo, hi = pr.min(), pr.max()
+    q = 0.25 * (hi - lo)
+    w = lambda m: float(np.percentile(pe[m], 95) - np.percentile(pe[m], 5)) if m.sum() > 3 else 0.0
+    return w(pr < lo + q), w(pr > hi - q)
+
+
+def _join_fragments(parts, cam_pos, cam_R, fovy, z_part):
+    """A bolt far from the camera can come out as two blobs, the threaded shank and the bright head, up to
+    four pixels apart (17% of lying M30 bolts in the look data, which then measure as M24). Join a shank
+    with the piece at its end when the two together still look like one kit bolt. Measured on 640 look
+    images: a nut or washer lying at the end of a whole bolt is round and the bolt already shows its head
+    (one end over 1.6 times wider than the other); a head piece is oblong and the shank has no wide end."""
+    parts = list(parts)
+    again = True
+    while again:
+        again = False
+        for i, (a, am) in enumerate(parts):
+            if a["length"] < 1.8 * max(a["width"], 1e-3):
+                continue
+            grown = None
+            for j, (b, bm) in enumerate(parts):
+                if j == i or b["length"] < 1.2 * b["width"] or np.linalg.norm(b["xy"] - a["xy"]) > BOLT_MAX:
+                    continue
+                if abs((b["xy"] - a["xy"]) @ np.array([-a["axis"][1], a["axis"][0]])) > 0.012:
+                    continue                                  # not in line with the shank
+                if grown is None:
+                    grown = cv2.dilate(am, JOIN_GAP)
+                if not (grown & bm).any():
+                    continue
+                w0, w1 = _end_widths(to_plane(cam_pos, cam_R, fovy, a["uv"], z_part)[:, :2], a["axis"])
+                if max(w0, w1) > 1.6 * max(min(w0, w1), 1e-3):
+                    continue                                  # it has a head already: a whole bolt
+                both = blob_part(am | bm, cam_pos, cam_R, fovy, z_part)
+                if both is None or both["length"] > BOLT_MAX or both["length"] < 2.1 * both["width"] \
+                        or both["width"] > BOLT_HEAD or both["length"] < 1.15 * max(a["length"], b["length"]):
+                    continue
+                parts = [q for k, q in enumerate(parts) if k not in (i, j)] + [(both, am | bm)]
+                again = True
+                break
+            if again:
+                break
+    return [p for p, _ in parts]
+
 
 def find_leaners(rgb, cyan, cam_pos, cam_R, fovy, fxy, Rf, face_x=0.125, half_y=0.115):
     """Small bolts on their head leaning against the block's lean face (fixture +x face).

@@ -259,7 +259,7 @@ class Planner:
                     self.pending = {"clause": clauses.index(c), "held": None,
                                     "key": LEAN_KEY if target.get("lean") else _size_key(target, c),
                                     "size": target.get("size") if target.get("kind") else None,
-                                    "count": len(self._cands(c, ctx)),
+                                    "count": len(self._cands(c, ctx, wide=True)),
                                     "others": [np.array(p["xy"], float) for p in parts if p is not target]}
                 return plan, out
             skips.append(out.get("skip") or ("unsafe" if out.get("unsafe") else ("ik_fail" if "ik_fail" in out else "?")))
@@ -279,8 +279,9 @@ class Planner:
             self.clauses, self.clause_text, self.pending = cl, instruction, None
         return self.clauses
 
-    def _cands(self, c, ctx):
-        """The parts a clause may mean, before its size or position words are applied."""
+    def _cands(self, c, ctx, wide=False):
+        """The parts a clause may mean, before its size or position words are applied. wide: everything
+        that could be of the kind, for counting what is left on the table."""
         free, kind = ctx["free"], c["kind"]
         if c["skill"] == "tray":
             kind = kind or "bolt"
@@ -294,7 +295,10 @@ class Planner:
         if c["skill"] == "standing_tray":
             return [p for p in free if _is_bolt(p) or (not p.get("kind") and p["length"] > 0.05)]
         if c["skill"] == "nut_pocket":
-            return [p for p in free if _is_flat_nut(p) or _is_edge_nut(p)]
+            nuts = [p for p in free if _is_flat_nut(p) or _is_edge_nut(p)]
+            sure = [p for p in nuts if not _is_dim_nut(p)]
+            need = 3 if c["rank"] == "mid" else (2 if c["rank"] or c["other"] else 1)   # nuts the wording implies
+            return nuts if wide or len(sure) < need else sure
         if c["skill"] == "washer_hole":
             flat = [p for p in free if not _is_bolt(p) and p["length"] < 1.45 * max(p["width"], 1e-3)]
             flat = [p for p in flat if p.get("hexness", 0.0) < 0.022] or flat     # rings, not hexagons
@@ -311,7 +315,7 @@ class Planner:
         if pend is None or pend["held"] is False or pend["clause"] >= len(clauses):
             return
         c = clauses[pend["clause"]]
-        left = len(self._cands(c, ctx))
+        left = len(self._cands(c, ctx, wide=True))
         if not c["all"]:
             c["mem"] = (pend["key"], pend["size"])
             c["others"] = pend.get("others", [])
@@ -340,7 +344,12 @@ class Planner:
             # which part the clause means was settled at the first pick: no size or rank test again
             return min(cands, key=lambda p: abs(math.log(max(key(p), 1e-9) / max(c["mem"][0], 1e-9)))), ""
         if c["size"]:
-            cands = [p for p in cands if _size_class(p, kind) == c["size"]]
+            sizes = KIT_SIZES[kind]
+            # a nut on its edge is only sized roughly: one kit size either way passes, it is toppled first
+            # and measured again lying flat
+            near = lambda p: kind == "nut" and not _is_flat_nut(p) and c["size"] in sizes \
+                and abs(sizes.index(_size_class(p, kind)) - sizes.index(c["size"])) <= 1
+            cands = [p for p in cands if _size_class(p, kind) == c["size"] or near(p)]
             if not cands:
                 return None, f"no {c['size']} {noun}"
         if c["other"]:                                # "the other bolt": not one an earlier clause took
@@ -593,10 +602,15 @@ def _is_flat_nut(p):
     if _is_bolt(p) or p["length"] > 1.25 * max(p["width"], 1e-3):
         return False
     af = _nut_af(p)
-    # an M36 nut (AF 55 mm) reads 0.015-0.024 in one look out of six; an M33 washer stays under 0.014, and the
-    # edge-standing nuts the 0.024 guards against are all under 45 mm
     h = p.get("hexness", 0.0)
-    return 0.0325 <= af <= 0.060 and (h >= 0.024 or (af >= 0.050 and h >= 0.0155))
+    if _is_big_edge_nut(p):
+        return False
+    # Measured on 640 look images (tools/partstats.py). Hexness under 0.024: M24 nut 21%, M30 9%, M36 10% of
+    # looks. The washers that share their size: M33 (AF 56-57) never over 0.012; M20 (AF 33.0-34.5) over
+    # 0.0165 in 1%, and the M24 nut starts at AF 33.9 (5% under 34.7). Nothing round lives at AF 43.5-50
+    # but the M30 nut.
+    weak = (af >= 0.0435 and h >= 0.0155) or (0.0344 <= af < 0.0435 and h >= 0.017)
+    return 0.0325 <= af <= 0.060 and (h >= 0.024 or weak)
 
 
 def _is_edge_nut(p):
@@ -607,9 +621,32 @@ def _is_edge_nut(p):
     if _is_bolt(p):
         return False
     rect = 0.036 < p["length"] < 0.062 and 0.018 < p["width"] < 0.036 and p["length"] > 1.3 * p["width"]
-    dim = 0.024 < p["length"] < 0.045 and 0.012 <= p.get("hexness", 0.0) < 0.024 \
+    return rect or _is_big_edge_nut(p) or _is_dim_nut(p)
+
+
+def _is_big_edge_nut(p):
+    """The M36 nut on one flat: 50-70 by 33-46 mm from above with strong corners (15 of its 24 looks in the
+    data; 4 of 34 M30 edge nuts, no washer, no flat nut). Under 50 mm long it cannot be told from a flat
+    M24 nut seen from a low angle (43-48 by 36-39 mm at the far side of the table)."""
+    if p.get("kind") or _is_bolt(p):
+        return False
+    return 0.050 <= p["length"] <= 0.070 and 0.033 <= p["width"] <= 0.046 \
+        and p["length"] >= 1.15 * p["width"] and p.get("hexness", 0.0) >= 0.030
+
+
+def _is_dim_nut(p):
+    """A small square-ish blob with weak corners. In the look data this is a washer or a small flat nut far
+    more often than a nut on its edge (80 against 5), so it counts as a nut only when no other nut is seen."""
+    if p.get("kind") or _is_bolt(p) or _is_flat_nut(p):
+        return False
+    return 0.024 < p["length"] < 0.045 and 0.012 <= p.get("hexness", 0.0) < 0.024 \
         and p["length"] <= 1.3 * p["width"]
-    return rect or dim
+
+
+def _edge_af(p):
+    """Across-flats guess for a nut on its edge: it shows corner to corner along, and its thickness (about
+    0.55 AF, plus the side face the camera sees) across."""
+    return max(p["length"] / 1.08, 1.4 * p["width"])
 
 
 COUNTERS = ("nut_tries", "hole_tries", "hole_knocks", "washer_tries", "stand_tries", "lean_tries")
@@ -642,7 +679,7 @@ def _guess_kind(p):
         return p["kind"]
     if _is_bolt(p):
         return "bolt"
-    if _is_flat_nut(p) or _is_edge_nut(p):
+    if _is_flat_nut(p) or (_is_edge_nut(p) and not _is_dim_nut(p)):
         return "nut"
     if p["length"] <= 1.25 * max(p["width"], 1e-3):      # round from above: hexagon corners tell nut from washer
         h = p.get("hexness", 0.0)
@@ -655,7 +692,7 @@ def _size_key(p, c):
     if p.get("kind") and p.get("size") and not p.get("lean"):
         return float(p["size"][1:])
     if c.get("skill") == "nut_pocket":
-        return _nut_af(p) if _is_flat_nut(p) else p["length"] / 1.08     # an edge-on nut shows corner to corner
+        return _nut_af(p) if _is_flat_nut(p) else _edge_af(p)
     return p["length"] * max(p["width"], 0.005)
 
 
@@ -676,7 +713,7 @@ def _size_class(p, kind):
     if kind == "bolt":
         return _bolt_size(p)
     if kind == "nut":
-        af = _nut_af(p) if not _is_edge_nut(p) or _is_flat_nut(p) else p["length"] / 1.08
+        af = _nut_af(p) if not _is_edge_nut(p) or _is_flat_nut(p) else _edge_af(p)
         return min(NUT_AF, key=lambda s: abs(NUT_AF[s] - af))
     od = max(p["length"], p["width"])
     return min(WASHER_OD, key=lambda s: abs(WASHER_OD[s] - od))
