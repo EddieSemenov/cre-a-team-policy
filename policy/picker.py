@@ -180,7 +180,8 @@ class Planner:
         free = [p for p in parts if not on_fixture(p)]
         # a small bolt leaning on the block is invisible to find_parts: add it as a part of its own when
         # the instruction names more bolts than the camera found, and let the bolt skills pull it off
-        if "bolt" in low and getattr(self, "lean_tries", 0) < LEAN_TRIES:
+        if "bolt" in low and getattr(self, "lean_tries", 0) < LEAN_TRIES \
+                and (not LEAN_ONLY_M16 or any(w in low for w in M16_WORDS)):
             seen_bolts = sum(1 for p in free if _is_bolt(p))
             if seen_bolts < _bolts_named(low):
                 for ln in P.find_leaners(rgb, cyan, cp, cR, arm.cam_fovy, fxy, Rf)[:1]:
@@ -369,6 +370,9 @@ def _normalise(text):
 PAD_X_HALF = 0.014       # half width of a finger pad across the opening direction
 STAND_TILTS = (math.radians(45.0), math.radians(30.0))
 LEAN_TRIES = 2
+LEAN_ONLY_M16 = True     # ablation B: True = look for a leaning bolt only when the instruction can mean the M16
+M16_WORDS = ("smaller", "smallest", "shorter", "shortest", "thinner", "little", "m16", "nearer", "nearest",
+             "closer", "closest")
 LEAN_FACE_X = 0.125      # the block face bolts lean on, fixture frame
 LEAN_GRIP_OUT = 0.031    # TCP this far out from the face: the finger links (24 mm half width) clear the block
 # A leaning M16x50 as the engine spawns it (tabletop.lean_pose, measured after it settles): 31-35 deg from
