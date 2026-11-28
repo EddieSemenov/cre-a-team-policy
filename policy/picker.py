@@ -259,7 +259,8 @@ class Planner:
                     self.pending = {"clause": clauses.index(c), "held": None,
                                     "key": LEAN_KEY if target.get("lean") else _size_key(target, c),
                                     "size": target.get("size") if target.get("kind") else None,
-                                    "count": len(self._cands(c, ctx))}
+                                    "count": len(self._cands(c, ctx)),
+                                    "others": [np.array(p["xy"], float) for p in parts if p is not target]}
                 return plan, out
             skips.append(out.get("skip") or ("unsafe" if out.get("unsafe") else ("ik_fail" if "ik_fail" in out else "?")))
             last = out
@@ -313,6 +314,7 @@ class Planner:
         left = len(self._cands(c, ctx))
         if not c["all"]:
             c["mem"] = (pend["key"], pend["size"])
+            c["others"] = pend.get("others", [])
             if left < pend["count"]:
                 c["placed"] = True
         elif left == 0:
@@ -329,9 +331,14 @@ class Planner:
             return None, f"no {noun}"
         key = lambda p: _size_key(p, c)
         if c["mem"] is not None:                      # it was lifted once: only that same part again
-            cands = [p for p in cands if _same_part(key(p), p, c["mem"], c)]
+            # a part that still lies where another lay at that pick is that other part, whatever its size
+            # looks like; the dropped one can look different where it landed (half in shadow, on its side)
+            moved = [p for p in cands if all(np.linalg.norm(p["xy"] - o) > STAYED for o in c.get("others", []))]
+            cands = [p for p in moved if _same_part(key(p), p, c["mem"], c)] or moved
             if not cands:
                 return None, f"{noun}: the part taken before is not on the table"
+            # which part the clause means was settled at the first pick: no size or rank test again
+            return min(cands, key=lambda p: abs(math.log(max(key(p), 1e-9) / max(c["mem"][0], 1e-9)))), ""
         if c["size"]:
             cands = [p for p in cands if _size_class(p, kind) == c["size"]]
             if not cands:
@@ -586,7 +593,10 @@ def _is_flat_nut(p):
     if _is_bolt(p) or p["length"] > 1.25 * max(p["width"], 1e-3):
         return False
     af = _nut_af(p)
-    return p.get("hexness", 0.0) >= 0.024 and 0.0325 <= af <= 0.060
+    # an M36 nut (AF 55 mm) reads 0.015-0.024 in one look out of six; an M33 washer stays under 0.014, and the
+    # edge-standing nuts the 0.024 guards against are all under 45 mm
+    h = p.get("hexness", 0.0)
+    return 0.0325 <= af <= 0.060 and (h >= 0.024 or (af >= 0.050 and h >= 0.0155))
 
 
 def _is_edge_nut(p):
@@ -604,6 +614,7 @@ def _is_edge_nut(p):
 
 COUNTERS = ("nut_tries", "hole_tries", "hole_knocks", "washer_tries", "stand_tries", "lean_tries")
 TRAY_TRIES = 4           # per tray clause, when another clause is still waiting
+STAYED = 0.020           # a part within this of where it lay at the last pick has not been moved (m)
 SPECK = 0.00015          # outline area (m2) under which an unlabelled blob is not a part (an M12 nut is 0.0003)
 LEAN_KEY = 0.060 * 0.018  # size key of the leaning small bolt once it lies on the table
 PLACE_MODES = ("tray", "nut_pocket", "bolt_hole", "lean_hole", "washer_hole", "bolt_standing_tray")
