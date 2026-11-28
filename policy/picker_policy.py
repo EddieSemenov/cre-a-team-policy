@@ -37,12 +37,14 @@ class PickerPolicy(Policy):
         self.plan = None
         self.plan_start = None
         self.attempts = 0
+        self.checks, self.pending = [], None
         print("[picker] ready", flush=True)
 
     def act(self, obs: dict[str, Any]) -> dict[str, Any]:
         ep, step = obs["episode_id"], int(obs["step"])
         if ep != self.episode or step == 0:
             self.episode, self.plan, self.plan_start, self.attempts = ep, None, None, 0
+            self.checks, self.pending = [], None
             self.planner.reset()
         if self.attempts >= MAX_ATTEMPTS:
             return {"type": "action_chunk", "actions": [HOLD] * 16}
@@ -60,8 +62,26 @@ class PickerPolicy(Policy):
                 self.attempts += 1  # nothing to pick (or no fixture): hold at the look pose and look again
                 return {"type": "action_chunk", "actions": [HOLD] * (1 if self.attempts < MAX_ATTEMPTS else 16)}
             self.plan, self.plan_start = plan, step
+            self.checks = list(getattr(self.planner, "checks", []))
         k = step - self.plan_start
+        if self.pending is not None and k == self.pending[0] + 1:
+            # this observation was taken right after the lift: did the fingers come up with the part?
+            idx, abort = self.pending
+            self.pending = None
+            try:
+                held = self.planner.holding(_rgb(obs["images"]["wrist"]))
+            except Exception:
+                held = True
+            print(f"[picker] ep={ep} step={step} grasp check: {'held' if held else 'EMPTY, abort'}", flush=True)
+            if not held:
+                self.plan, self.plan_start, k = abort, step, 0
         chunk = self.plan[k:k + 16]
+        for idx, abort in self.checks:
+            if k <= idx < k + len(chunk):
+                chunk = self.plan[k:idx + 1]       # end the chunk on the check pose so the next image shows it
+                self.pending = (idx, abort)
+                self.checks = [c for c in self.checks if c[0] != idx]
+                break
         if chunk:
             return {"type": "action_chunk", "actions": chunk}
         # the plan ended back at the look pose: look again and retry if a part is still out

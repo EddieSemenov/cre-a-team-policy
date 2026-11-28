@@ -72,7 +72,7 @@ def find_parts(rgb, cam_pos, cam_R, fovy, z_part=0.015, min_px=25):
         # hexagon phase: boundary radius modulates 6-fold, peaks at the corners
         blob = (lab == k).astype(np.uint8)
         cnts, _ = cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        hex_corner, hexness, mean_r = None, 0.0, 0.0
+        hex_corner, hexness, mean_r, af_hex = None, 0.0, 0.0, 0.0
         if cnts:
             b = max(cnts, key=len).reshape(-1, 2).astype(float)
             B = to_plane(cam_pos, cam_R, fovy, b, z_part)[:, :2] - c
@@ -81,7 +81,14 @@ def find_parts(rgb, cam_pos, cam_R, fovy, z_part=0.015, min_px=25):
             hex_corner = float(np.angle(z6) / 6)
             hexness = float(abs(z6) / (len(r) * max(r.mean(), 1e-6)))
             mean_r = float(r.mean())
-        parts.append({"hexness": hexness, "mean_r": mean_r, "hex_corner": hex_corner, "xy": c, "axis": axis, "length": float(length), "width": float(width),
+            # across-flats: width of the outline along the three flat normals (corner + 30 deg + k*60)
+            widths = []
+            for k6 in range(3):
+                nrm = hex_corner + math.pi / 6 + k6 * math.pi / 3
+                pr6 = B @ np.array([math.cos(nrm), math.sin(nrm)])
+                widths.append(np.percentile(pr6, 97) - np.percentile(pr6, 3))
+            af_hex = float(np.median(widths))
+        parts.append({"af_hex": af_hex, "hexness": hexness, "mean_r": mean_r, "hex_corner": hex_corner, "xy": c, "axis": axis, "length": float(length), "width": float(width),
                       "area_m2": float(len(P)) , "px": int(len(xs)), "uv": np.stack([xs, ys], 1)})
     parts.sort(key=lambda p: -p["length"] * max(p["width"], 0.005))
     return parts, cyan
@@ -101,3 +108,18 @@ def find_fixture_pose(cyan, cam_pos, cam_R, fovy, z=0.0):
     yaw = min(cands, key=lambda t: abs(((t + math.pi / 2) + math.pi) % (2 * math.pi) - math.pi))
     yaw = (yaw + math.pi) % (2 * math.pi) - math.pi
     return np.array([cx, cy]), yaw
+
+
+def finger_gap(rgb):
+    """Gap in px between the two dark finger links near the bottom of the wrist view (median over rows).
+    Closed on nothing the links touch (~25 px); closed on any kit part they stay apart (46+ px).
+    Returns -1 when the fingers can't be found (then the caller assumes the part is held)."""
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    dark = hsv[..., 2] < 45
+    h, w = dark.shape
+    gaps = []
+    for r in range(int(h * 0.80), h - 5, 5):
+        xs = np.nonzero(dark[r, w // 2 - 150:w // 2 + 150])[0]
+        if len(xs) >= 2:
+            gaps.append(int(np.diff(xs).max()))
+    return int(np.median(gaps)) if len(gaps) >= 3 else -1

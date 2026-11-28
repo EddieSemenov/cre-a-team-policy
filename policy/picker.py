@@ -26,6 +26,7 @@ SLOW_D = 0.02          # near the part and the tray
 FLANGE_STEP = 0.014    # m per 50 ms step = 0.32 m/s at the flange; the protective stop is at 0.6 m/s
 LOOK_SETTLE = 4
 OPEN, CLOSED = 1.0, 0.0
+HELD_MIN = 34           # finger gap (px) above which something is held: empty 25, held 46+ (calibrated)
 PAD_C = 0.081          # pad centre below the TCP along the approach axis
 PAD_HALF = 0.033
 HOVER = 0.20
@@ -108,23 +109,27 @@ class Planner:
             step_q.append(dense[-1])
         return step_q, True
 
-    def _slow(self, q_start, qs, grips):
+    def _slow(self, q_start, qs, grips, marks=()):
         """Re-time a joint path so the flange moves at most FLANGE_STEP and every joint at most MAX_D per step."""
-        out_q, out_g = [], []
+        out_q, out_g, out_m = [], [], []
         prev = np.array(q_start, float)
         fprev = self.arm.flange(prev)
-        for q, g in zip(qs, grips):
+        marks = set(marks)
+        for i, (q, g) in enumerate(zip(qs, grips)):
             q = np.array(q, float)
             f = self.arm.flange(q)
             n = max(1, int(math.ceil(max(np.linalg.norm(f - fprev) / FLANGE_STEP,
                                          np.abs(q - prev).max() / MAX_D))))
             for k in range(1, n + 1):
                 out_q.append(prev + (q - prev) * (k / n)); out_g.append(g)
+            if i in marks:
+                out_m.append(len(out_q) - 1)
             prev, fprev = q, f
+        self.marks_out = out_m
         return out_q, out_g
 
-    def _to_actions(self, q_start, qs, grips):
-        qs, grips = self._slow(q_start, qs, grips)
+    def _to_actions(self, q_start, qs, grips, marks=()):
+        qs, grips = self._slow(q_start, qs, grips, marks)
         # ease in and out of every move: no step more than ~1.6x the previous one at the ends
         acts, prev = [], np.array(q_start, float)
         for q, g in zip(qs, grips):
@@ -132,6 +137,11 @@ class Planner:
             acts.append({"type": "joint_delta", "values": [float(v) for v in d], "gripper": float(g)})
             prev = prev + d
         return acts
+
+    def holding(self, rgb):
+        """Wrist view right after a lift: is a part between the fingers?"""
+        g = P.finger_gap(rgb)
+        return g < 0 or g > HELD_MIN
 
     def plan(self, rgb: np.ndarray, instruction: str):
         arm = self.arm
@@ -258,6 +268,8 @@ class Planner:
         q, qs, grips = LOOK_Q.copy(), [], []
         g = OPEN
         pos0, R0 = arm.tip(q)
+        closed_at, check = None, None
+        self.checks = []
         for pos, R, grip, speed, hold in wps:
             seg, ok = self._cartesian(q, pos0, R0, pos, R, speed)
             if not ok:
@@ -265,6 +277,13 @@ class Planner:
                 return None, info
             qs += seg; grips += [g] * len(seg)
             q = seg[-1] if seg else q
+            if g == CLOSED and closed_at is not None and check is None and pos[2] > closed_at + 0.03 \
+                    and info.get("mode") != "knock":
+                # just lifted the part: stop here, look at the fingers, and abort if they came up empty
+                qs += [q] * 3; grips += [CLOSED] * 3
+                check = (len(qs) - 1, q.copy(), pos.copy())
+            if grip == CLOSED and g == OPEN:
+                closed_at = pos[2]
             g = grip
             qs += [q] * hold; grips += [g] * hold
             pos0, R0 = pos, R
@@ -276,7 +295,23 @@ class Planner:
         if worst < 0.025:
             info["unsafe"] = True   # would leave the real arm's safety box or joint ranges: don't run it
             return None, info
-        return self._to_actions(LOOK_Q, qs, grips), info
+        acts = self._to_actions(LOOK_Q, qs, grips, [check[0]] if check else [])
+        if check:
+            idx = self.marks_out[0]
+            qc, pc = check[1], check[2]
+            look_p, look_R = arm.tip(LOOK_Q)
+            up = np.r_[pc[:2], max(pc[2], HOVER)]
+            seg1, ok1 = self._cartesian(qc, pc, arm.tip(qc)[1], up, look_R, MAX_D)
+            qa = seg1[-1] if (ok1 and seg1) else qc
+            seg2, ok2 = self._cartesian(qa, up, look_R, look_p, look_R, MAX_D)
+            if ok1 and ok2:
+                qab = [qc] * 4 + seg1 + seg2
+                qe = qab[-1]
+                qab += (_interp(qe, LOOK_Q, MAX_D) if np.abs(qe - LOOK_Q).max() > 1e-9 else []) + [LOOK_Q] * 4
+                if min(arm.safety_margin(qq) for qq in qab[::2]) >= 0.025:
+                    self.checks = [(idx, self._to_actions(qc, qab, [OPEN] * len(qab)))]
+            info["check"] = idx if self.checks else "none"
+        return acts, info
 
 
 SYNONYMS = [("compartment", "tray"), ("bin", "tray"), ("container", "tray"), ("box", "tray"),
@@ -514,6 +549,7 @@ def _plan_knock(self, part, info):
 
 
 WASHERS = [(0.024, "m12"), (0.030, "m16"), (0.037, "m20"), (0.060, "m33")]   # outer diameter -> size
+WASHER_PLACE_FIX = np.array([-0.0015, 0.0065])   # measured washer landing bias over 6 seeds
 WASHER_BORE = {"m12": "m16", "m16": "m16", "m20": "m16", "m33": "m30"}       # the hole each one lies over
 
 
@@ -533,7 +569,7 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info):
     w = _select(flat, "washer", low, fxy + Rf @ TRAY_OFFSET)
     od = max(w["length"], w["width"])
     size = min(WASHERS, key=lambda t: abs(t[0] - od))[1]
-    bore = fxy + Rf @ BOLTS[WASHER_BORE[size]][3]
+    bore = fxy + Rf @ BOLTS[WASHER_BORE[size]][3] + WASHER_PLACE_FIX
     xy = w["xy"] - np.array([0.0038, 0.0017])     # measured blob-centre bias for flat parts
     _, Rl = arm.tip(LOOK_Q)
     cur = math.atan2(Rl[1, 1], Rl[0, 1])
