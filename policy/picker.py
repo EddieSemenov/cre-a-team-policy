@@ -192,12 +192,18 @@ class Planner:
         if not skills:
             info["skip"] = "no known goal in the instruction"
             return None, info
-        last = info
+        # what the camera saw (length, width, hexness in mm) and why each skill passed: for the run log
+        seen = [(round(p["length"] * 1000), round(p["width"] * 1000), round(p.get("hexness", 0) * 1000),
+                 int(on_fixture(p))) for p in parts]
+        last, skips = info, []
         for _, fn in sorted(skills, key=lambda t: t[0]):
             plan, out = fn()
             if plan is not None:
+                out["seen"], out["skips"] = seen, skips
                 return plan, out
+            skips.append(out.get("skip") or ("unsafe" if out.get("unsafe") else ("ik_fail" if "ik_fail" in out else "?")))
             last = out
+        last["seen"], last["skips"] = seen, skips
         return None, last
 
     def _plan_tray(self, parts, low, tray, Rf, info):
