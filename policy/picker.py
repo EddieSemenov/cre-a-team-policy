@@ -34,7 +34,12 @@ FIX_BIAS = np.array([-0.0133, -0.0121])
 # fixture-frame seat positions (m), from assets/fixture/fixture_v3.json
 POCKETS = {"m24": (np.array([0.07735, -0.0825]), 0.041), "m30": (np.array([0.07735, 0.0775]), 0.051),
            "m36": (np.array([0.07735, -0.005]), 0.060)}
-BLOCK_TOP = 0.115  # tray centre in the fixture frame (m)
+BLOCK_TOP = 0.115
+# bolt kit: (length, head height, shank diameter) and its bore centre in the fixture frame
+BOLTS = {"m16": (0.050, 0.010, 0.016, np.array([0.0072, 0.0035])),
+         "m24": (0.070, 0.015, 0.024, np.array([0.0072, 0.0860])),
+         "m30": (0.100, 0.0187, 0.030, np.array([0.0072, -0.0825]))}
+FOOT_HALF = np.array([0.125, 0.115])   # fixture footprint half-size (m)  # tray centre in the fixture frame (m)
 
 def _decode(b64: str) -> np.ndarray:
     buf = np.frombuffer(base64.b64decode(b64), np.uint8)
@@ -119,13 +124,21 @@ class Planner:
         tray = fxy + Rf @ TRAY_OFFSET
         # ignore anything already lying in the tray
         parts = [p for p in parts if not (abs((Rf.T @ (p["xy"] - tray))[0]) < 0.07 and abs((Rf.T @ (p["xy"] - tray))[1]) < 0.13)]
+        on_fixture = lambda p: bool(np.all(np.abs(Rf.T @ (p["xy"] - fxy)) < FOOT_HALF + 0.012))
         info["parts"] = len(parts)
         if not parts:
             return None, info
         low = instruction.lower()
-        if "pocket" in low and "tray" not in low:
+        if "tray" not in low and ("pocket" in low or "hole" in low):
             info["instruction"] = low
-            return self._plan_nut_pocket(parts, fxy, fyaw, Rf, info)
+            free = [p for p in parts if not on_fixture(p)]
+            if "pocket" in low:
+                plan, info2 = self._plan_nut_pocket(free, fxy, fyaw, Rf, dict(info))
+                if plan is not None:
+                    return plan, info2
+            if "hole" in low:
+                return self._plan_bolt_hole(free, fxy, fyaw, Rf, info)
+            return None, info
         if "tray" not in low:
             info["skip"] = "no tray in instruction"
             return None, info
@@ -271,6 +284,111 @@ def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info):
 
 
 Planner._plan_nut_pocket = _plan_nut_pocket
+
+
+def _head_end(arm, part, z):
+    """Head and tip ends of a lying bolt blob (the head end is the wider quarter)."""
+    cp, cR = arm.camera(LOOK_Q)
+    Pw = P.to_plane(cp, cR, arm.cam_fovy, part["uv"], z)[:, :2]
+    c = Pw.mean(0)
+    w, V = np.linalg.eigh(np.cov((Pw - c).T))
+    ax, perp = V[:, 1], V[:, 0]
+    pr, pe = (Pw - c) @ ax, (Pw - c) @ perp
+    lo, hi = pr.min(), pr.max()
+    L = hi - lo
+    def width(mask):
+        q = pe[mask]
+        return np.percentile(q, 95) - np.percentile(q, 5) if mask.sum() > 3 else 0.0
+    wl, wh = width(pr < lo + 0.25 * L), width(pr > hi - 0.25 * L)
+    return (c + ax * hi, c + ax * lo) if wh > wl else (c + ax * lo, c + ax * hi)
+
+
+def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info):
+    """Pick the named bolt by its shank near the head, turn it tip-down and drop it into its bore."""
+    arm = self.arm
+    low = info.get("instruction", "")
+    bolts = [p for p in parts if _is_bolt(p)]
+    if not bolts:
+        info["skip"] = "no bolt"
+        return None, info
+    bolt = _select(bolts, "bolt", low, fxy + Rf @ TRAY_OFFSET)
+    L = bolt["length"]
+    size = "m16" if L < 0.073 else ("m24" if L < 0.102 else "m30")
+    length, head_h, d, bore_local = BOLTS[size]
+    if size != "m16" and "smaller" in low:
+        info["skip"] = f"selected bolt looks {size}, not the smaller one"   # never put the decoy in a hole
+        return None, info
+    if L < 0.75 * (length + head_h):
+        info["skip"] = "bolt not lying flat"   # leaning or standing: knock it over first
+        return self._plan_knock(bolt, info)
+    head, tip = _head_end(arm, bolt, d / 2)
+    bias = np.array([0.0038, 0.0017])
+    head, tip = head - bias, tip - bias
+    u = (tip - head) / max(np.linalg.norm(tip - head), 1e-6)       # head -> tip, on the table
+    s_grip = head_h + 0.0135 + 0.004                                 # just below the head, clear of it
+    grip = head + u * s_grip
+    bore = fxy + Rf @ bore_local
+    info.update(mode="bolt_hole", bolt=(grip.round(3).tolist(), round(L, 3)), size=size, bore=bore.round(3).tolist())
+    # lying grasp: approach down, finger-open axis across the bolt, TCP x along the bolt
+    _, Rl = arm.tip(LOOK_Q)
+    cur = math.atan2(Rl[1, 1], Rl[0, 1])
+    gyaw = _near_yaw(math.atan2(u[1], u[0]) + math.pi / 2, cur, math.pi)
+    Rg = _down(gyaw)
+    lat = d / 2
+    depth = 0.138 - (0.024 / 0.067) * lat      # pad tips swing lower as the fingers close
+    grasp_z = depth + 0.002
+    a = grasp_z - d / 2                         # TCP -> bolt axis, along the approach
+    head_in_x = float(Rg[:2, 0] @ (-u))         # >0: the head lies along TCP +x
+    # place frame: approach horizontal toward the block (fixture +x), bolt axis vertical with the head up
+    zn = np.r_[Rf @ np.array([1.0, 0.0]), 0.0]
+    xn = np.array([0.0, 0.0, 1.0 if head_in_x > 0 else -1.0])
+    yn = np.cross(zn, xn)
+    Rp = np.stack([xn, yn, zn], 1)
+    tip_below = (length + head_h) - s_grip                   # tip below the grip point once vertical
+    place_z = BLOCK_TOP + 0.0135 + 0.004                      # pad lower edge just clear of the block top
+    tcp_xy = bore - a * zn[:2]
+    look_p, look_R = arm.tip(LOOK_Q)
+    wps = [
+        (np.r_[grip, HOVER], Rg, OPEN, MAX_D, 0),
+        (np.r_[grip, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
+        (np.r_[grip, grasp_z], Rg, OPEN, SLOW_D, 2),
+        (np.r_[grip, grasp_z], Rg, CLOSED, SLOW_D, 16),
+        (np.r_[grip, 0.30], Rg, CLOSED, SLOW_D * 1.5, 0),
+        (np.r_[tcp_xy - 0.06 * zn[:2], place_z + tip_below + 0.06], Rp, CLOSED, SLOW_D * 1.5, 4),
+        (np.r_[tcp_xy, place_z + tip_below + 0.03], Rp, CLOSED, SLOW_D, 4),
+        (np.r_[tcp_xy, place_z], Rp, CLOSED, SLOW_D * 0.6, 6),
+        (np.r_[tcp_xy, place_z], Rp, OPEN, SLOW_D, 14),
+        (np.r_[tcp_xy - 0.06 * zn[:2], place_z + 0.02], Rp, OPEN, SLOW_D, 0),
+        (np.r_[tcp_xy - 0.06 * zn[:2], 0.30], Rp, OPEN, MAX_D, 0),
+        (look_p, look_R, OPEN, MAX_D, 0),
+    ]
+    return self._execute(wps, info)
+
+
+def _plan_knock(self, part, info):
+    """Nudge a standing or leaning part over: close on it, lift a little, let go."""
+    arm = self.arm
+    xy = part["xy"]
+    _, Rl = arm.tip(LOOK_Q)
+    cur = math.atan2(Rl[1, 1], Rl[0, 1])
+    ax = part["axis"]
+    gyaw = _near_yaw(math.atan2(ax[1], ax[0]) + math.pi / 2, cur, math.pi)
+    Rg = _down(gyaw)
+    look_p, look_R = arm.tip(LOOK_Q)
+    wps = [
+        (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
+        (np.r_[xy, 0.16], Rg, OPEN, SLOW_D, 2),
+        (np.r_[xy, 0.16], Rg, CLOSED, SLOW_D, 14),
+        (np.r_[xy, 0.20], Rg, CLOSED, SLOW_D, 0),
+        (np.r_[xy, 0.20], Rg, OPEN, SLOW_D, 10),
+        (look_p, look_R, OPEN, MAX_D, 0),
+    ]
+    info["mode"] = "knock"
+    return self._execute(wps, info)
+
+
+Planner._plan_bolt_hole = _plan_bolt_hole
+Planner._plan_knock = _plan_knock
 
 
 def _wrap(d):
