@@ -41,6 +41,44 @@ def find_fixture(cyan, cam_pos, cam_R, fovy):
     ys, xs = np.nonzero(lab == k)
     return np.stack([xs, ys], 1)
 
+def blob_part(blob, cam_pos, cam_R, fovy, z_part=0.015):
+    """Measure one blob (a uint8 mask of a single part): centre, long axis, length, width and hexagon
+    features, all on the plane at height z_part. None when the blob is off the table in front of the robot."""
+    ys, xs = np.nonzero(blob)
+    P = to_plane(cam_pos, cam_R, fovy, np.stack([xs, ys], 1), z_part)[:, :2]
+    # only parts on the table in front of the robot
+    c = P.mean(0)
+    if not (0.42 < c[0] < 1.1 and -0.7 < c[1] < 0.7):
+        return None
+    C = np.cov((P - c).T) if len(P) > 2 else np.eye(2) * 1e-6
+    w, V = np.linalg.eigh(C)
+    axis = V[:, 1]
+    proj = (P - c) @ axis
+    length = proj.max() - proj.min()
+    width = np.ptp((P - c) @ V[:, 0])
+    # hexagon phase: boundary radius modulates 6-fold, peaks at the corners
+    cnts, _ = cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    hex_corner, hexness, mean_r, af_hex = None, 0.0, 0.0, 0.0
+    if cnts:
+        b = max(cnts, key=len).reshape(-1, 2).astype(float)
+        B = to_plane(cam_pos, cam_R, fovy, b, z_part)[:, :2] - c
+        th = np.arctan2(B[:, 1], B[:, 0]); r = np.hypot(B[:, 0], B[:, 1])
+        z6 = np.sum((r - r.mean()) * np.exp(6j * th))
+        hex_corner = float(np.angle(z6) / 6)
+        hexness = float(abs(z6) / (len(r) * max(r.mean(), 1e-6)))
+        mean_r = float(r.mean())
+        # across-flats: width of the outline along the three flat normals (corner + 30 deg + k*60)
+        widths = []
+        for k6 in range(3):
+            nrm = hex_corner + math.pi / 6 + k6 * math.pi / 3
+            pr6 = B @ np.array([math.cos(nrm), math.sin(nrm)])
+            widths.append(np.percentile(pr6, 97) - np.percentile(pr6, 3))
+        af_hex = float(np.median(widths))
+    return {"af_hex": af_hex, "hexness": hexness, "mean_r": mean_r, "hex_corner": hex_corner, "xy": c, "axis": axis,
+            "length": float(length), "width": float(width), "area_m2": float(len(P)), "px": int(len(xs)),
+            "uv": np.stack([xs, ys], 1)}
+
+
 def find_parts(rgb, cam_pos, cam_R, fovy, z_part=0.015, min_px=25):
     cyan, bright = masks(rgb)
     keep_out = cv2.dilate(cyan, np.ones((11, 11), np.uint8))
@@ -57,39 +95,9 @@ def find_parts(rgb, cam_pos, cam_R, fovy, z_part=0.015, min_px=25):
     for k in range(1, n):
         if stats[k, cv2.CC_STAT_AREA] < min_px:
             continue
-        ys, xs = np.nonzero(lab == k)
-        P = to_plane(cam_pos, cam_R, fovy, np.stack([xs, ys], 1), z_part)[:, :2]
-        # only parts on the table in front of the robot
-        c = P.mean(0)
-        if not (0.42 < c[0] < 1.1 and -0.7 < c[1] < 0.7):
-            continue
-        C = np.cov((P - c).T) if len(P) > 2 else np.eye(2) * 1e-6
-        w, V = np.linalg.eigh(C)
-        axis = V[:, 1]
-        proj = (P - c) @ axis
-        length = proj.max() - proj.min()
-        width = np.ptp((P - c) @ V[:, 0])
-        # hexagon phase: boundary radius modulates 6-fold, peaks at the corners
-        blob = (lab == k).astype(np.uint8)
-        cnts, _ = cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        hex_corner, hexness, mean_r, af_hex = None, 0.0, 0.0, 0.0
-        if cnts:
-            b = max(cnts, key=len).reshape(-1, 2).astype(float)
-            B = to_plane(cam_pos, cam_R, fovy, b, z_part)[:, :2] - c
-            th = np.arctan2(B[:, 1], B[:, 0]); r = np.hypot(B[:, 0], B[:, 1])
-            z6 = np.sum((r - r.mean()) * np.exp(6j * th))
-            hex_corner = float(np.angle(z6) / 6)
-            hexness = float(abs(z6) / (len(r) * max(r.mean(), 1e-6)))
-            mean_r = float(r.mean())
-            # across-flats: width of the outline along the three flat normals (corner + 30 deg + k*60)
-            widths = []
-            for k6 in range(3):
-                nrm = hex_corner + math.pi / 6 + k6 * math.pi / 3
-                pr6 = B @ np.array([math.cos(nrm), math.sin(nrm)])
-                widths.append(np.percentile(pr6, 97) - np.percentile(pr6, 3))
-            af_hex = float(np.median(widths))
-        parts.append({"af_hex": af_hex, "hexness": hexness, "mean_r": mean_r, "hex_corner": hex_corner, "xy": c, "axis": axis, "length": float(length), "width": float(width),
-                      "area_m2": float(len(P)) , "px": int(len(xs)), "uv": np.stack([xs, ys], 1)})
+        part = blob_part((lab == k).astype(np.uint8), cam_pos, cam_R, fovy, z_part)
+        if part is not None:
+            parts.append(part)
     parts.sort(key=lambda p: -p["length"] * max(p["width"], 0.005))
     return parts, cyan
 

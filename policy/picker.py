@@ -44,6 +44,20 @@ BOLTS = {"m16": (0.050, 0.010, 0.016, np.array([0.0072, 0.0035])),
          "m30": (0.100, 0.0187, 0.030, np.array([0.0072, -0.0825]))}
 FOOT_HALF = np.array([0.125, 0.115])   # fixture footprint half-size (m)  # tray centre in the fixture frame (m)
 
+FLAT_BIAS = np.array([0.0038, 0.0017])   # measured bias of the blob centre of a flat part at the look pose
+
+
+def _centre(p):
+    """Centre of a flat part on the table: the blob centre less the measured bias, or the exact position
+    when whoever built the part list knows it (`xy_true`: the farm's oracle mode, never the camera)."""
+    return np.asarray(p["xy_true"], float).copy() if p.get("xy_true") is not None else p["xy"] - FLAT_BIAS
+
+
+def _xy(p):
+    """Where a part is, as seen (or exactly, when the part list knows: see _centre)."""
+    return np.asarray(p["xy_true"], float).copy() if p.get("xy_true") is not None else p["xy"]
+
+
 def _decode(b64: str) -> np.ndarray:
     buf = np.frombuffer(base64.b64decode(b64), np.uint8)
     return cv2.cvtColor(cv2.imdecode(buf, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
@@ -235,7 +249,7 @@ class Planner:
         # several named kinds ("the bolt and the washer"): take whichever is still out
         cands = []
         for k in kinds:
-            sub = [p for p in parts if (_is_bolt(p) if k == "bolt" else not _is_bolt(p))]
+            sub = [p for p in parts if _is_kind(p, k)]
             if not sub and len(kinds) == 1:
                 sub = parts          # a leaning or standing bolt can look short and fat from above
             if sub:
@@ -252,10 +266,14 @@ class Planner:
         pose = "flat"
         if want == "bolt":
             pose = "lying" if L >= 0.108 else ("standing" if L >= 0.083 else "leaning")
+            if part.get("pose") in ("lying", "standing", "leaning"):
+                pose = part["pose"]
         if pose in ("standing", "leaning"):
             # the visible pixels sit well above the table: re-project them at mid height
             zmid = 0.06 if pose == "standing" else 0.045
             xy = P.to_plane(cp, cR, arm.cam_fovy, part["uv"], zmid)[:, :2].mean(0)
+        if part.get("xy_true") is not None:
+            xy = np.asarray(part["xy_true"], float).copy()
         info["pose"] = pose
         info["part"] = (xy.round(3).tolist(), round(part["length"], 3), round(part["width"], 3))
         # finger-open direction across the part's long axis; pick the sign nearest the current wrist
@@ -278,7 +296,7 @@ class Planner:
         # the fingers opened just past its shank, and a round part with the fingers along the long side.
         if want == "bolt":
             dyaw = fyaw
-            d_held = 0.016 if L < 0.073 else (0.024 if L < 0.102 else 0.030)
+            d_held = BOLTS[_bolt_size(part)][2] if part.get("size") else (0.016 if L < 0.073 else (0.024 if L < 0.102 else 0.030))
             release = float(np.clip((d_held + 0.022 + 0.018) / 0.153, 0.3, 0.5))
         else:
             dyaw = fyaw + math.pi / 2
@@ -389,14 +407,39 @@ def _bolts_named(low):
     return 2 if any(w in low for w in COMPARE_WORDS) else 1
 
 
+# A part may arrive already labelled: kind ("bolt" | "nut" | "washer"), size ("m16" .. "m36", washers "m12" ..
+# "m33") and pose ("lying" | "standing" | "leaning" for a bolt, "flat" | "on_edge" otherwise). The farm's
+# oracle mode labels every part with the truth; the camera labels nothing yet, and the rules of thumb below
+# decide from the outline.
+NUT_AF = {"m12": 0.018, "m16": 0.024, "m20": 0.030, "m24": 0.036, "m30": 0.046, "m36": 0.055}
+
+
 def _is_bolt(p):
     if p.get("lean"):
         return True
+    if p.get("kind"):
+        return p["kind"] == "bolt"
     return p["length"] >= 2.1 * max(p["width"], 1e-3) or p["length"] >= 0.075
+
+
+def _is_kind(p, kind):
+    """Is this part of the named kind? Without a label only bolt / not-bolt can be told apart."""
+    if p.get("kind") and not p.get("lean"):
+        return p["kind"] == kind
+    return _is_bolt(p) if kind == "bolt" else not _is_bolt(p)
+
+
+def _bolt_size(p):
+    if p.get("size") in BOLTS:
+        return p["size"]
+    L = p["length"]
+    return "m16" if L < 0.073 else ("m24" if L < 0.102 else "m30")
 
 
 def _nut_af(p):
     """Across-flats estimate from the outline's mean radius (calibrated on flat M30 nuts)."""
+    if p.get("kind") == "nut" and p.get("size") in NUT_AF:
+        return NUT_AF[p["size"]]
     return 1.99 * p.get("mean_r", 0.0) if p.get("mean_r") else min(p["length"], p["width"])
 
 
@@ -404,6 +447,8 @@ def _is_flat_nut(p):
     """A nut lying flat: square-ish outline with clear hexagon corners and a pocket-nut size.
     Hexness >= 0.024 rejects washers (<0.01) and edge-standing nuts seen in dim light (0.017-0.022),
     which look almost square from above and used to be sized as small flat nuts."""
+    if p.get("kind"):
+        return p["kind"] == "nut" and p.get("pose", "flat") == "flat" and p.get("size") in POCKETS
     if _is_bolt(p) or p["length"] > 1.25 * max(p["width"], 1e-3):
         return False
     af = _nut_af(p)
@@ -413,6 +458,8 @@ def _is_flat_nut(p):
 def _is_edge_nut(p):
     """A nut standing on one flat: a short, fat rectangle from above, or in dim light a small
     square-ish blob with weak hexagon corners (not a washer ring, which has almost none)."""
+    if p.get("kind"):
+        return p["kind"] == "nut" and p.get("pose") == "on_edge"
     if _is_bolt(p):
         return False
     rect = 0.036 < p["length"] < 0.062 and 0.018 < p["width"] < 0.036 and p["length"] > 1.3 * p["width"]
@@ -423,10 +470,7 @@ def _is_edge_nut(p):
 
 def _select(parts, want, low, tray):
     """Pick the part the instruction names: its kind, then size or position words."""
-    if want == "bolt":
-        cands = [p for p in parts if _is_bolt(p)] or parts
-    else:
-        cands = [p for p in parts if not _is_bolt(p)] or parts
+    cands = [p for p in parts if _is_kind(p, want)] or parts
     size = lambda p: p["length"] * max(p["width"], 0.005)
     # only size/position words attached to this part's noun count ("the smaller bolt", "the nut nearer the tray")
     m = re.search(r"((?:\w+\s+){0,4})" + want + r"s?\b((?:\s+\w+){0,4})", low)
@@ -479,7 +523,7 @@ def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info):
     pyaw = _near_yaw(fyaw + math.pi / 2, gyaw, math.pi / 3)
     grasp_z = 0.134   # pads close just above the table instead of pressing into it
     release_z = BLOCK_TOP + 0.0075 + (0.0015 + PAD_C + PAD_HALF)  # nut just above the pocket mouth, finger links off the block
-    xy = nut["xy"] - np.array([0.0038, 0.0017])  # measured bias of the blob centre for a flat nut
+    xy = _centre(nut)
     Rg, Rp = _down(gyaw), _down(pyaw)
     look_p, look_R = arm.tip(LOOK_Q)
     wps = [
@@ -501,7 +545,9 @@ Planner._plan_nut_pocket = _plan_nut_pocket
 
 
 def _head_end(arm, part, z):
-    """Head and tip ends of a lying bolt blob (the head end is the wider quarter)."""
+    """Head and tip ends of a lying bolt blob (the head end is the wider quarter), less the blob bias."""
+    if part.get("head_true") is not None:
+        return np.asarray(part["head_true"], float).copy(), np.asarray(part["tip_true"], float).copy()
     cp, cR = arm.camera(LOOK_Q)
     Pw = P.to_plane(cp, cR, arm.cam_fovy, part["uv"], z)[:, :2]
     c = Pw.mean(0)
@@ -514,7 +560,8 @@ def _head_end(arm, part, z):
         q = pe[mask]
         return np.percentile(q, 95) - np.percentile(q, 5) if mask.sum() > 3 else 0.0
     wl, wh = width(pr < lo + 0.25 * L), width(pr > hi - 0.25 * L)
-    return (c + ax * hi, c + ax * lo) if wh > wl else (c + ax * lo, c + ax * hi)
+    head, tip = (c + ax * hi, c + ax * lo) if wh > wl else (c + ax * lo, c + ax * hi)
+    return head - FLAT_BIAS, tip - FLAT_BIAS
 
 
 def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info):
@@ -529,7 +576,7 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info):
     if bolt.get("lean"):
         return self._plan_lean_hole(bolt, parts, fxy, Rf, info)
     L = bolt["length"]
-    size = "m16" if L < 0.073 else ("m24" if L < 0.102 else "m30")
+    size = _bolt_size(bolt)
     length, head_h, d, bore_local = BOLTS[size]
     small_words = ("smaller", "smallest", "shorter", "shortest", "little")
     big_words = ("larger", "largest", "longer", "longest", "bigger", "biggest")
@@ -543,14 +590,13 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info):
         return None, info
     # A lying bolt in shadow can read up to ~30% short, so only a clearly short outline means it is
     # leaning or standing. Knock that over once (not counted as a placement try), then pick it lying.
-    if L < 0.62 * (length + head_h) and getattr(self, "hole_knocks", 0) < 1:
+    not_lying = (bolt["pose"] != "lying") if bolt.get("pose") else L < 0.62 * (length + head_h)
+    if not_lying and getattr(self, "hole_knocks", 0) < 1:
         self.hole_knocks = getattr(self, "hole_knocks", 0) + 1
         info["skip"] = "bolt not lying flat"
         return self._plan_knock(bolt, info)
     self.hole_tries = getattr(self, "hole_tries", 0) + 1
     head, tip = _head_end(arm, bolt, d / 2)
-    bias = np.array([0.0038, 0.0017])
-    head, tip = head - bias, tip - bias
     u = (tip - head) / max(np.linalg.norm(tip - head), 1e-6)       # head -> tip, on the table
     s_grip = head_h + 0.0135 + 0.004                                 # just below the head, clear of it
     grip = head + u * s_grip
@@ -678,7 +724,7 @@ def _plan_topple(self, part, fxy, info):
     """Tip over a nut standing on one flat: sweep the closed fingers through it along its bore axis
     (the short side of its outline), a few cm above the table, pushing away from the fixture."""
     arm = self.arm
-    xy = part["xy"]
+    xy = _xy(part)
     ax = np.asarray(part["axis"], float)
     ax = ax / max(np.linalg.norm(ax), 1e-9)
     push = np.array([-ax[1], ax[0]])
@@ -709,7 +755,7 @@ def _plan_topple(self, part, fxy, info):
 def _plan_knock(self, part, info):
     """Nudge a standing or leaning part over: close on it, lift a little, let go."""
     arm = self.arm
-    xy = part["xy"]
+    xy = _xy(part)
     _, Rl = arm.tip(LOOK_Q)
     cur = math.atan2(Rl[1, 1], Rl[0, 1])
     ax = part["axis"]
@@ -790,6 +836,8 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info):
     low = info.get("instruction", "")
     flat = [p for p in parts if not _is_bolt(p) and p["length"] < 1.45 * max(p["width"], 1e-3)]
     flat = [p for p in flat if p.get("hexness", 0.0) < 0.022] or flat     # rings, not hexagons
+    if any(p.get("kind") for p in parts):
+        flat = [p for p in parts if p.get("kind") == "washer"]
     if not flat:
         info["skip"] = "no washer"
         return None, info
@@ -800,8 +848,10 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info):
     w = _select(flat, "washer", low, fxy + Rf @ TRAY_OFFSET)
     od = max(w["length"], w["width"])
     size = min(WASHERS, key=lambda t: abs(t[0] - od))[1]
+    if w.get("kind") == "washer" and w.get("size") in WASHER_BORE:
+        size = w["size"]
     bore = fxy + Rf @ BOLTS[WASHER_BORE[size]][3] + WASHER_PLACE_FIX
-    xy = w["xy"] - np.array([0.0038, 0.0017])     # measured blob-centre bias for flat parts
+    xy = _centre(w)
     _, Rl = arm.tip(LOOK_Q)
     cur = math.atan2(Rl[1, 1], Rl[0, 1])
     ax = w["axis"]
@@ -830,7 +880,7 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info):
     """Pick a lying bolt near its tip, turn it head-down and stand it on its head in the tray."""
     arm = self.arm
     low = info.get("instruction", "")
-    bolts = [p for p in parts if _is_bolt(p) or p["length"] > 0.05]
+    bolts = [p for p in parts if _is_bolt(p) or (not p.get("kind") and p["length"] > 0.05)]
     if not bolts:
         info["skip"] = "no bolt"
         return None, info
@@ -842,14 +892,12 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info):
         return None, info
     bolt = _select(bolts, "bolt", low, tray)
     L = bolt["length"]
-    size = "m16" if L < 0.073 else ("m24" if L < 0.102 else "m30")
+    size = _bolt_size(bolt)
     length, head_h, d, _ = BOLTS[size]
-    if L < 0.75 * (length + head_h):
+    if (bolt["pose"] != "lying") if bolt.get("pose") else L < 0.75 * (length + head_h):
         info["skip"] = "bolt not lying flat"
         return self._plan_knock(bolt, info)
     head, tip = _head_end(arm, bolt, d / 2)
-    bias = np.array([0.0038, 0.0017])
-    head, tip = head - bias, tip - bias
     u = (tip - head) / max(np.linalg.norm(tip - head), 1e-6)
     total = length + head_h
     s_grip = total - 0.0135 - 0.006                 # near the tip, pads clear of the end
