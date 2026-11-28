@@ -69,7 +69,7 @@ class PickerPolicy(Policy):
             idx, abort = self.pending
             self.pending = None
             try:
-                held = self.planner.holding(_rgb(obs["images"]["wrist"]))
+                held = self.planner.holding(_rgb(obs["images"]["wrist"]), (obs.get("proprio") or {}).get("gripper"))
             except Exception:
                 held = True
             print(f"[picker] ep={ep} step={step} grasp check: {'held' if held else 'EMPTY, abort'}", flush=True)

@@ -93,6 +93,42 @@ def find_parts(rgb, cam_pos, cam_R, fovy, z_part=0.015, min_px=25):
     parts.sort(key=lambda p: -p["length"] * max(p["width"], 0.005))
     return parts, cyan
 
+def find_leaners(rgb, cyan, cam_pos, cam_R, fovy, fxy, Rf, face_x=0.125, half_y=0.115):
+    """Small bolts on their head leaning against the block's lean face (fixture +x face).
+    find_parts cannot see them: the block top overhangs most of the bolt in the look image and the rest
+    falls inside the dilated cyan keep-out. What shows is a small solid bright blob glued to the face.
+    Returns [{"y": fixture-local position along the face, "px": blob size}], biggest first."""
+    _, bright = masks(rgb)
+    m = bright & (1 - cyan)
+    m[205:, :] = 0                       # the arm and the fingers
+    near = cv2.dilate(cyan, np.ones((11, 11), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(m)
+    out = []
+    for k in range(1, n):
+        area = int(stats[k, cv2.CC_STAT_AREA])
+        if not 14 <= area <= 110:
+            continue
+        ys, xs = np.nonzero(lab == k)
+        if near[ys, xs].mean() < 0.3:    # it has to hug the block
+            continue
+        L = (to_plane(cam_pos, cam_R, fovy, np.stack([xs, ys], 1), 0.03)[:, :2] - fxy) @ Rf
+        x0, x1, y0, y1 = L[:, 0].min(), L[:, 0].max(), L[:, 1].min(), L[:, 1].max()
+        if not (face_x < x0 < face_x + 0.03 and x1 < face_x + 0.045 and -half_y < y0 and y1 < half_y):
+            continue
+        if x1 - x0 > 0.030 or y1 - y0 > 0.030:   # washers lying at the face are wider
+            continue
+        blob = (lab == k).astype(np.uint8)
+        cnts, hier = cv2.findContours(blob, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+        if hier is not None and any(h[3] >= 0 for h in hier[0]):   # a ring: washer or nut
+            continue
+        hull = cv2.contourArea(cv2.convexHull(max(cnts, key=len)))
+        if hull > 0 and area < 0.6 * hull:
+            continue
+        out.append({"y": float((y0 + y1) / 2) - 0.0045, "px": area})
+    out.sort(key=lambda d: -d["px"])
+    return out
+
+
 def find_fixture_pose(cyan, cam_pos, cam_R, fovy, z=0.0):
     """Fixture footprint centre (xy) and yaw from the cyan mask, projected on the plane at height z."""
     n, lab, stats, _ = cv2.connectedComponentsWithStats(cyan)
