@@ -65,6 +65,8 @@ class Planner:
     def reset(self):
         self.nut_tries = 0
         self.hole_tries = 0
+        self.washer_tries = 0
+        self.stand_tries = 0
 
     def look_chunk(self):
         qs = _interp(HOME_Q, LOOK_Q, 0.01)
@@ -151,21 +153,59 @@ class Planner:
         info["parts"] = len(parts)
         if not parts:
             return None, info
-        low = instruction.lower()
-        if "tray" not in low and ("pocket" in low or "hole" in low):
-            info["instruction"] = low
-            free = [p for p in parts if not on_fixture(p)]
-            if "pocket" in low:
-                plan, info2 = self._plan_nut_pocket(free, fxy, fyaw, Rf, dict(info))
-                if plan is not None:
-                    return plan, info2
-            if "hole" in low:
-                return self._plan_bolt_hole(free, fxy, fyaw, Rf, info)
+        low = _normalise(instruction)
+        info["instruction"] = low
+        free = [p for p in parts if not on_fixture(p)]
+        # one skill per goal the instruction names, tried in the order they are mentioned; each returns
+        # None when its part is not (or no longer) available, and the look-plan-retry loop moves on
+        skills = []
+        def at(*words):
+            idx = [low.find(w) for w in words if w in low]
+            return min(idx) if idx else None
+        standing = any(w in low for w in ("stand", "upright", "on its head", "head down", "head-down", "vertical"))
+        if (i := at("tray")) is not None:
+            if standing and "bolt" in low:
+                skills.append((i, lambda: self._plan_bolt_standing_tray(free, fxy, fyaw, Rf, tray, dict(info))))
+            else:
+                skills.append((i, lambda: self._plan_tray(parts, low, tray, Rf, dict(info))))
+        if (i := at("pocket")) is not None:
+            skills.append((i, lambda: self._plan_nut_pocket(free, fxy, fyaw, Rf, dict(info))))
+        if (i := at("hole")) is not None:
+            wi, bi = at("washer"), at("bolt")
+            if wi is not None:   # a washer over a hole goes down before any bolt through it
+                skills.append((min(i, wi) - 0.5, lambda: self._plan_washer_hole(free, fxy, fyaw, Rf, dict(info))))
+            if bi is not None:
+                skills.append((i, lambda: self._plan_bolt_hole(free, fxy, fyaw, Rf, dict(info))))
+        if not skills:
+            info["skip"] = "no known goal in the instruction"
             return None, info
-        if "tray" not in low:
-            info["skip"] = "no tray in instruction"
+        last = info
+        for _, fn in sorted(skills, key=lambda t: t[0]):
+            plan, out = fn()
+            if plan is not None:
+                return plan, out
+            last = out
+        return None, last
+
+    def _plan_tray(self, parts, low, tray, Rf, info):
+        arm = self.arm
+        fyaw = math.atan2(Rf[1, 0], Rf[0, 0])
+        cp, cR = arm.camera(LOOK_Q)
+        want = "washer" if "washer" in low else ("nut" if "nut" in low else "bolt")
+        kinds = [k for k in ("bolt", "nut", "washer") if k in low] or [want]
+        # several named kinds ("the bolt and the washer"): take whichever is still out
+        cands = []
+        for k in kinds:
+            sub = [p for p in parts if (_is_bolt(p) if k == "bolt" else not _is_bolt(p))]
+            if not sub and len(kinds) == 1:
+                sub = parts          # a leaning or standing bolt can look short and fat from above
+            if sub:
+                cands.append((k, _select(sub, k, low, tray)))
+        if not cands:
+            info["skip"] = "nothing to put in the tray"
             return None, info
-        part = _select(parts, want, low, tray)
+        want, part = cands[0]
+
         xy, axis = part["xy"], part["axis"]
         L = part["length"]
         pose = "flat"
@@ -237,6 +277,18 @@ class Planner:
             info["unsafe"] = True   # would leave the real arm's safety box or joint ranges: don't run it
             return None, info
         return self._to_actions(LOOK_Q, qs, grips), info
+
+
+SYNONYMS = [("compartment", "tray"), ("bin", "tray"), ("container", "tray"), ("box", "tray"),
+            ("recess", "pocket"), ("socket", "pocket"), ("hexagonal", "hex"), ("bore", "hole"), ("opening", "hole"),
+            ("screw", "bolt"), ("ring", "washer")]
+
+
+def _normalise(text):
+    low = " " + text.lower() + " "
+    for a, b in SYNONYMS:
+        low = re.sub(r"\b" + a + r"(e?s)?\b", b, low)
+    return low.strip()
 
 
 def _is_bolt(p):
@@ -461,6 +513,120 @@ def _plan_knock(self, part, info):
     return self._execute(wps, info)
 
 
+WASHERS = [(0.024, "m12"), (0.030, "m16"), (0.037, "m20"), (0.060, "m33")]   # outer diameter -> size
+WASHER_BORE = {"m12": "m16", "m16": "m16", "m20": "m16", "m33": "m30"}       # the hole each one lies over
+
+
+def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info):
+    """Lay the named washer flat over the mouth of the hole that matches it."""
+    arm = self.arm
+    low = info.get("instruction", "")
+    flat = [p for p in parts if not _is_bolt(p) and p["length"] < 1.45 * max(p["width"], 1e-3)]
+    flat = [p for p in flat if p.get("hexness", 0.0) < 0.022] or flat     # rings, not hexagons
+    if not flat:
+        info["skip"] = "no washer"
+        return None, info
+    self.washer_tries = getattr(self, "washer_tries", 0) + 1
+    if self.washer_tries > 3:
+        info["skip"] = "washer: out of tries"
+        return None, info
+    w = _select(flat, "washer", low, fxy + Rf @ TRAY_OFFSET)
+    od = max(w["length"], w["width"])
+    size = min(WASHERS, key=lambda t: abs(t[0] - od))[1]
+    bore = fxy + Rf @ BOLTS[WASHER_BORE[size]][3]
+    xy = w["xy"] - np.array([0.0038, 0.0017])     # measured blob-centre bias for flat parts
+    _, Rl = arm.tip(LOOK_Q)
+    cur = math.atan2(Rl[1, 1], Rl[0, 1])
+    ax = w["axis"]
+    gyaw = _near_yaw(math.atan2(ax[1], ax[0]) + math.pi / 2, cur, math.pi)
+    Rg = _down(gyaw)
+    grasp_z = 0.130
+    release_z = BLOCK_TOP + 0.004 + grasp_z      # washer bottom just above the block top
+    look_p, look_R = arm.tip(LOOK_Q)
+    info.update(mode="washer_hole", washer=(xy.round(3).tolist(), round(od, 3)), size=size, bore=bore.round(3).tolist())
+    wps = [
+        (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
+        (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
+        (np.r_[xy, grasp_z], Rg, OPEN, SLOW_D, 2),
+        (np.r_[xy, grasp_z], Rg, CLOSED, SLOW_D, 14),
+        (np.r_[xy, release_z + 0.08], Rg, CLOSED, SLOW_D * 1.5, 0),
+        (np.r_[bore, release_z + 0.08], Rg, CLOSED, MAX_D, 0),
+        (np.r_[bore, release_z], Rg, CLOSED, SLOW_D, 6),
+        (np.r_[bore, release_z], Rg, OPEN, SLOW_D, 14),
+        (np.r_[bore, release_z + 0.08], Rg, OPEN, MAX_D, 0),
+        (look_p, look_R, OPEN, MAX_D, 0),
+    ]
+    return self._execute(wps, info)
+
+
+def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info):
+    """Pick a lying bolt near its tip, turn it head-down and stand it on its head in the tray."""
+    arm = self.arm
+    low = info.get("instruction", "")
+    bolts = [p for p in parts if _is_bolt(p) or p["length"] > 0.05]
+    if not bolts:
+        info["skip"] = "no bolt"
+        return None, info
+    self.stand_tries = getattr(self, "stand_tries", 0) + 1
+    if self.stand_tries > 4:
+        info["skip"] = "standing: out of tries"
+        return None, info
+    bolt = _select(bolts, "bolt", low, tray)
+    L = bolt["length"]
+    size = "m16" if L < 0.073 else ("m24" if L < 0.102 else "m30")
+    length, head_h, d, _ = BOLTS[size]
+    if L < 0.75 * (length + head_h):
+        info["skip"] = "bolt not lying flat"
+        return self._plan_knock(bolt, info)
+    head, tip = _head_end(arm, bolt, d / 2)
+    bias = np.array([0.0038, 0.0017])
+    head, tip = head - bias, tip - bias
+    u = (tip - head) / max(np.linalg.norm(tip - head), 1e-6)
+    total = length + head_h
+    s_grip = total - 0.0135 - 0.006                 # near the tip, pads clear of the end
+    grip = head + u * s_grip
+    _, Rl = arm.tip(LOOK_Q)
+    cur = math.atan2(Rl[1, 1], Rl[0, 1])
+    gyaw = _near_yaw(math.atan2(u[1], u[0]) + math.pi / 2, cur, math.pi)
+    Rg = _down(gyaw)
+    depth = 0.138 - (0.024 / 0.067) * (d / 2)
+    grasp_z = depth + 0.002
+    a = grasp_z - d / 2
+    head_in_x = float(Rg[:2, 0] @ (-u))           # >0: the head lies along TCP +x
+    release_z = 0.004 + 0.008 + s_grip              # head face 8 mm above the tray floor
+    look_p, look_R = arm.tip(LOOK_Q)
+    info.update(mode="bolt_standing_tray", bolt=(grip.round(3).tolist(), round(L, 3)), size=size,
+                tray=tray.round(3).tolist())
+    for ang in (0.0, math.pi / 2, -math.pi / 2, math.pi):
+        c2, s2 = math.cos(ang), math.sin(ang)
+        zn = np.r_[Rf @ np.array([c2, s2]), 0.0]
+        xn = np.array([0.0, 0.0, -1.0 if head_in_x > 0 else 1.0])   # head down
+        yn = np.cross(zn, xn)
+        Rp = np.stack([xn, yn, zn], 1)
+        tcp_xy = tray - a * zn[:2]
+        wps = [
+            (np.r_[grip, HOVER], Rg, OPEN, MAX_D, 0),
+            (np.r_[grip, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
+            (np.r_[grip, grasp_z], Rg, OPEN, SLOW_D, 2),
+            (np.r_[grip, grasp_z], Rg, CLOSED, SLOW_D, 16),
+            (np.r_[grip, 0.32], Rg, CLOSED, SLOW_D * 1.5, 0),
+            (np.r_[tcp_xy, 0.32], Rp, CLOSED, SLOW_D * 1.5, 4),
+            (np.r_[tcp_xy, release_z + 0.04], Rp, CLOSED, SLOW_D, 4),
+            (np.r_[tcp_xy, release_z], Rp, CLOSED, SLOW_D * 0.6, 8),
+            (np.r_[tcp_xy, release_z], Rp, OPEN, SLOW_D * 0.5, 16),
+            (np.r_[tcp_xy - 0.06 * zn[:2], release_z + 0.01], Rp, OPEN, SLOW_D * 0.6, 0),
+            (np.r_[tcp_xy - 0.06 * zn[:2], 0.32], Rp, OPEN, MAX_D, 0),
+            (look_p, look_R, OPEN, MAX_D, 0),
+        ]
+        plan, out = self._execute(wps, dict(info))
+        if plan is not None:
+            return plan, out
+    info["skip"] = "no safe approach to stand the bolt"
+    return None, info
+
+
+Planner._plan_washer_hole = _plan_washer_hole
+Planner._plan_bolt_standing_tray = _plan_bolt_standing_tray
 Planner._plan_bolt_hole = _plan_bolt_hole
 Planner._bolt_hole_wps = _bolt_hole_wps
 Planner._plan_knock = _plan_knock
