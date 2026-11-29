@@ -54,6 +54,12 @@ p3 = mk(0.045, 0.030); pl._second_opinion(None, [p3])
 checks.append(("no bolt is made of what the rules call no bolt", "cn" not in p3))
 big, small = mk(0.074, 0.016, 40), mk(0.060, 0.016, 20); pl._second_opinion(None, [small, big])
 checks.append(("one part, two outlines: only the largest carries the label", "cn" in big and "cn" not in small))
+class FakeNut:
+    def read(self, rgb, uv):
+        return {"part": "nut_m30", "p": 0.95, "pose": "flat", "p_pose": 0.95, "kind": "nut", "size": "m30"}
+pl.cropnet = FakeNut(); p4 = mk(0.046, 0.045); pl._second_opinion(None, [p4])
+checks.append(("bolt labels only by default: a nut answer is not kept", K.CN_KINDS == ("bolt",) and "cn" not in p4))
+pl.cropnet = Fake()
 old = K.CN_SURE; K.CN_SURE = 2.0
 p2 = mk(0.060, 0.016); pl._second_opinion(None, [p2])
 K.CN_SURE = old

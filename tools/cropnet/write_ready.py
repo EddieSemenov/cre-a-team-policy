@@ -60,10 +60,11 @@ L += [f"## Branch and commit", f"`fix/cropnet`, head `{head}` (on `75382a2`, que
       "A kept label then replaces these rule readings and nothing else:",
       "- **bolt size** (M16 / M24 / M30): `_bolt_size`, `_size_class`, and the size key used for rank words (`_size_key`: the labelled "
       "bolt ranks by what it measures lying, in any pose);",
-      "- **nut or washer, and its size**, among outlines the rules already call no bolt: `_guess_kind`, `_is_kind`, `_surely`, "
-      "`_size_class`, `_task_washer`, `_is_dim_nut`;",
+      "- **nothing about nuts and washers**: `CN_KINDS = (\"bolt\",)`. An outline the model calls a nut or a washer gets no label "
+      "and the rules read it as today. (The code can follow nut and washer labels too, `CN_KINDS = (\"bolt\", \"nut\", \"washer\")`: "
+      "same farm totals, but a public episode lost on the fresh seeds, so it is off.)",
       "- **pose**, only when the pose probability is also at least `CN_SURE_POSE` = " + ("0.90" if "CN_SURE_POSE" not in a.sets else "2.0, that is never (this arm ran with the pose label off)") + ": bolt standing or lying "
-      "(`_stand_size`, `_reads_standing`, the lying test in `_plan_bolt_hole`; in `_plan_bolt_standing_tray` only its standing reading counts and a short outline still gets the upright try first), nut flat or on edge "
+      "(`_stand_size`, `_reads_standing`, the lying test in `_plan_bolt_hole`; in `_plan_bolt_standing_tray` only its standing reading counts and a short outline still gets the upright try first). A \"leaning\" answer changes nothing.",
       "(`_is_flat_nut`, `_is_edge_nut`). A \"leaning\" answer changes nothing.",
       "",
       "Untouched: the oracle's labels, the leaning-bolt marks (`_mark_big_leaner`, `find_leaners`), `_same_part`, the tray skill's own "
@@ -73,7 +74,7 @@ L += [f"## Branch and commit", f"`fix/cropnet`, head `{head}` (on `75382a2`, que
       "`cropnet.load()` returns None when `cropnet/cropnet.onnx` is missing from the weights, cannot be parsed, or fails its one test "
       "forward; `PickerPolicy.load()` then prints `crop classifier: none, rules only` and `planner.cropnet` is None. `_second_opinion` "
       "asks nothing, no part gets a label, and every label function falls through to the rules: the same decisions as `75382a2`. A read "
-      "that throws on one outline skips that outline. Tested in `tests/test_cropnet_fallback.py` (20 checks; not yet in `farm/gate.sh`); "
+      "that throws on one outline skips that outline. Tested in `tests/test_cropnet_fallback.py` (21 checks; not yet in `farm/gate.sh`); "
       "`farm/gate.sh` passes on the tree with no model file.",
       "",
       "## Files changed",
@@ -82,7 +83,8 @@ L += [f"## Branch and commit", f"`fix/cropnet`, head `{head}` (on `75382a2`, que
       "functions named above), `tests/test_cropnet_fallback.py`, offline tooling under `tools/cropnet/`.", "",
       "## How to switch it off",
       "Leave `cropnet/cropnet.onnx` out of the weights, or set `CN_KINDS = ()` or `CN_SURE = 2.0` in `policy/picker.py` "
-      "(farm: `--sets 'CN_SURE=2.0'`). Pose label only: `CN_SURE_POSE = 2.0`.", "",
+      "(farm: `--sets 'CN_SURE=2.0'`). Pose label only: `CN_SURE_POSE = 2.0`. The farm arms below ran `1abd2cd` with "
+      "`--sets 'CN_KINDS=\"bolt\"'`; the branch head has that as its default and differs in nothing else under `policy/`.", "",
       f"## Held-out accuracy against the rules (model `{a.run}`)",
       f"Trained on {tr['train']} crops; {tr['held_out']} held out ({tr['held_out_scenes']} whole scenes or episodes, 15%, none in both sets).", "",
       "| test set | crops | identity: rules | identity: model | size given kind: rules | model | pose: rules | pose: model |", "|---|---|---|---|---|---|---|---|"]

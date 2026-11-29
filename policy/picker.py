@@ -834,10 +834,14 @@ NUT_AF = {"m12": 0.018, "m16": 0.024, "m20": 0.030, "m24": 0.036, "m30": 0.046, 
 # outline off the fixture and keeps its answer on the part ("cn") only where it is at least CN_SURE of the
 # part; its pose is kept only where it is CN_SURE_POSE of that too. A kept answer replaces the rules of
 # thumb below (kind, size, standing or lying); everywhere else, and whenever the model file is missing or
-# does not load, the rules decide as before. CN_KINDS: the kinds it may name.
+# does not load, the rules decide as before. CN_KINDS: the kinds it may name. Bolts only: on the farm
+# (57 cells, seeds 0-7 and fresh seeds 30-37) bolt labels alone give the whole gain (674 -> 689 and 647 -> 662
+# of 912) and leave both public tasks without a lost episode; with nut and washer labels as well the totals
+# are the same (690, 660) and a public episode is lost on the fresh seeds, where a rightly read flat nut skips
+# the knock the rules' misreading gave it and the leaning bolt is then not found.
 CN_SURE = 0.90
 CN_SURE_POSE = 0.90
-CN_KINDS = ("bolt", "nut", "washer")
+CN_KINDS = ("bolt",)
 # The skills choose their target among "the bolts" and "the rest" as the rules split them, and are tuned to
 # that split: a standing bolt's head piece reads as a nut and is passed over, a half-hidden decoy bolt reads
 # as no bolt and the search for a leaning one goes on. So the classifier refines inside the rules' split
