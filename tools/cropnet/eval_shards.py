@@ -17,11 +17,12 @@ ap.add_argument("--run", default="a"); ap.add_argument("--tag", default="ep1"); 
 ap.add_argument("--only-held", action="store_true", help="only episodes of the held-out 15% (for a model trained on this tag)")
 a = ap.parse_args()
 d = os.path.join(HERE, "data", a.tag, "shards")
-if a.get:
-    os.makedirs(os.path.dirname(d), exist_ok=True)
-    subprocess.run(["modal", "volume", "get", "--force", "rc-cropnet", f"shards/{a.tag}", os.path.dirname(d) + "/dl"], check=True)
-    src = os.path.join(os.path.dirname(d), "dl", a.tag)
-    os.replace(src if os.path.isdir(src) else os.path.join(os.path.dirname(d), "dl"), d)
+if a.get:                                   # rc-cropnet:/shards/<tag>/ -> data/<tag>/shards/
+    tmp = os.path.join(os.path.dirname(d), "dl")
+    os.makedirs(tmp, exist_ok=True)
+    subprocess.run(["modal", "volume", "get", "--force", "rc-cropnet", f"shards/{a.tag}/", tmp + "/"], check=True)
+    os.replace(os.path.join(tmp, a.tag), d)
+    os.rmdir(tmp)
 spec = importlib.util.spec_from_file_location("cropnet_policy", os.path.join(REPO, "policy", "cropnet.py"))
 cn = importlib.util.module_from_spec(spec); spec.loader.exec_module(cn)
 net = cn.CropNet(os.path.join(HERE, "out", a.run, "cropnet.onnx"))

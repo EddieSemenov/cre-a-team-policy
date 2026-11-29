@@ -1008,6 +1008,10 @@ def _size_key(p, c):
         return float(p["size"][1:])
     if p.get("lean"):                      # a leaning bolt: what it will measure once it lies on the table
         return LEAN_LYING_KEY[p.get("lean_size", "m16")]
+    if (cn := _cn(p)) is not None and cn["kind"] == "bolt":
+        # a bolt the crop classifier is sure of: ranked by its true size whatever its pose and however much
+        # of it shows ("the shorter bolt" of a standing M24 and a lying M16), on the same scale as the rest
+        return LEAN_LYING_KEY[cn["size"]]
     if p.get("stands"):                    # a bolt on its head: likewise (from above it looks short)
         return LEAN_LYING_KEY[p["stands"]]
     if c.get("skill") == "nut_pocket":

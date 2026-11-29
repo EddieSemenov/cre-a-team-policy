@@ -29,6 +29,11 @@ checks += [("rules: a short fat outline is no bolt", K._is_bolt(stub) is False),
 b = part(0.045, 0.030, cn=cn("bolt", "m24", "standing"))
 checks += [("label: bolt", K._is_bolt(b) and K._guess_kind(b) == "bolt"), ("label: size", K._bolt_size(b) == "m24" and K._size_class(b, "bolt") == "m24"),
            ("label: standing", K._cn_pose(b) == "standing")]
+# two bolts in different poses rank by true size: a standing M24 (a short outline) above a lying M16
+st24, ly16 = part(0.045, 0.030, cn=cn("bolt", "m24", "standing")), part(0.060, 0.016, cn=cn("bolt", "m16", "lying"))
+checks += [("rank: standing M24 above lying M16", K._size_key(st24, {}) > K._size_key(ly16, {})),
+           ("rank: without labels the outline would say the reverse", K._size_key(part(0.045, 0.030), {}) < K._size_key(part(0.075, 0.020), {})),
+           ("rank: a labelled bolt against an unlabelled lying M30", K._size_key(st24, {}) < K._size_key(part(0.118, 0.033), {}))]
 n = part(0.046, 0.045, 0.004, cn=cn("nut", "m30", "flat"))
 checks += [("label: flat pocket nut", K._is_flat_nut(n) and not K._is_edge_nut(n) and K._guess_kind(n) == "nut" and K._size_class(n, "nut") == "m30")]
 w = part(0.046, 0.045, 0.03, cn=cn("washer", "m33"))
