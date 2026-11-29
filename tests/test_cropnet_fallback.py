@@ -42,10 +42,15 @@ class Fake:
     def read(self, rgb, uv):
         return {"part": "bolt_m24x70", "p": 0.95, "pose": "standing", "p_pose": 0.95, "kind": "bolt", "size": "m24"}
 pl = K.Planner.__new__(K.Planner); pl.cropnet = Fake()
-p1 = part(0.045, 0.030, uv=np.zeros((20, 2), int)); pl._second_opinion(None, [p1])
-checks.append(("sure label is kept", p1.get("cn", {}).get("size") == "m24"))
+mk = lambda L, W, n=20: part(L, W, uv=np.zeros((n, 2), int))
+p1 = mk(0.060, 0.016); pl._second_opinion(None, [p1])
+checks.append(("sure label is kept on what the rules call a bolt too", p1.get("cn", {}).get("size") == "m24"))
+p3 = mk(0.045, 0.030); pl._second_opinion(None, [p3])
+checks.append(("no bolt is made of what the rules call no bolt", "cn" not in p3))
+big, small = mk(0.074, 0.016, 40), mk(0.060, 0.016, 20); pl._second_opinion(None, [small, big])
+checks.append(("one part, two outlines: only the largest carries the label", "cn" in big and "cn" not in small))
 old = K.CN_SURE; K.CN_SURE = 2.0
-p2 = part(0.045, 0.030, uv=np.zeros((20, 2), int)); pl._second_opinion(None, [p2])
+p2 = mk(0.060, 0.016); pl._second_opinion(None, [p2])
 K.CN_SURE = old
 checks.append(("CN_SURE over 1 keeps nothing", "cn" not in p2))
 bad = 0

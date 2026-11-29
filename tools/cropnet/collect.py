@@ -33,6 +33,23 @@ def _tools():
     return _POL
 
 
+def truth_of(e):
+    """Every part's kit id, pose in words, position and rotation right now, and the true wrist camera."""
+    import mujoco
+    import crops as C
+    m, d = e.model, e.data
+    cid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, "wrist")
+    cam = {"pos": d.cam_xpos[cid].tolist(), "mat": d.cam_xmat[cid].tolist(), "fovy": float(m.cam_fovy[cid])}
+    parts = []
+    for n in [tp.name for tp in e.task.parts] + list(getattr(e, "active_clutter", ())):
+        part = e._parts[n].part
+        pos, rot = e.part_pose(n)
+        parts.append({"name": n, "part": part.part_id, "kind": part.shape, "size": part.part_id.split("_")[1].split("x")[0],
+                      "pose": C.state_of(part.shape, rot), "pos": pos.tolist(), "rot": np.asarray(rot).tolist(),
+                      "clutter": n.startswith("clutter")})
+    return {"parts": parts, "cam_look": {"wrist": cam}}
+
+
 def scene(task, seed, profile):
     """-> (rows, crops, masks, part rows) for one scene; rows carry the scene key."""
     import cv2, mujoco
@@ -49,18 +66,8 @@ def scene(task, seed, profile):
         res = e.step(JointDelta(tuple(a["values"]), a["gripper"]))
     b = io.BytesIO(); Image.fromarray(res.obs.images["wrist"]).save(b, format="JPEG", quality=90)
     rgb = cv2.cvtColor(cv2.imdecode(np.frombuffer(b.getvalue(), np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
-    m, d = e.model, e.data
-    cid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, "wrist")
-    cam = {"pos": d.cam_xpos[cid].tolist(), "mat": d.cam_xmat[cid].tolist(), "fovy": float(m.cam_fovy[cid])}
-    parts = []
-    for n in [tp.name for tp in e.task.parts] + list(getattr(e, "active_clutter", ())):
-        part = e._parts[n].part
-        pos, rot = e.part_pose(n)
-        parts.append({"name": n, "part": part.part_id, "kind": part.shape, "size": part.part_id.split("_")[1].split("x")[0],
-                      "pose": C.state_of(part.shape, rot), "pos": pos.tolist(), "rot": np.asarray(rot).tolist(),
-                      "clutter": n.startswith("clutter")})
+    truth = truth_of(e)
     fx = e.episode.fixture
-    truth = {"parts": parts, "cam_look": {"wrist": cam}}
     rows, crops, masks, prow = C.extract(rgb, truth, t["K"], t["P"], t["arm"], t["kit"])
     key = f"{task}-{seed}-{profile}"
     for r in rows:

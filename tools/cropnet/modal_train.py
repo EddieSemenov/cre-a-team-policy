@@ -51,14 +51,23 @@ def train(tag: str, run: str, extra: str = "", epochs: int = 40, width: int = 32
                 torch.tensor([[r["cu"], r["cv"]] for r in rows], dtype=torch.float32))
 
     t0 = time.time()
-    crops, masks, rows = load(tag)
-    test = np.array([held_out(r["scene"]) for r in rows])
+    cs, ms, rows = [], [], []
+    for t in tag.split(","):
+        c, m, r = load(t)
+        for x in r:
+            x["tag"] = t
+        cs.append(c); ms.append(m); rows += r
+    crops, masks = np.concatenate(cs), np.concatenate(ms)
+    del cs, ms
+    # held out by whole scene; every look of one episode counts as one scene ("group")
+    test = np.array([held_out(r.get("group", r["scene"])) for r in rows])
     yp, yo, uv = targets(rows)
     X = torch.tensor(crops).to(dev); M = torch.tensor(masks).to(dev)
     yp, yo, uv = yp.to(dev), yo.to(dev), uv.to(dev)
     tr = torch.tensor(np.nonzero(~test)[0]).to(dev); te = torch.tensor(np.nonzero(test)[0]).to(dev)
     log = {"crops": len(rows), "train": int(len(tr)), "held_out": int(len(te)),
-           "scenes": len({r["scene"] for r in rows}), "held_out_scenes": len({r["scene"] for r, t in zip(rows, test) if t}),
+           "scenes": len({r.get("group", r["scene"]) for r in rows}),
+           "held_out_scenes": len({r.get("group", r["scene"]) for r, t in zip(rows, test) if t}),
            "load_s": round(time.time() - t0, 1), "epochs": []}
     print(log, flush=True)
 
@@ -97,7 +106,7 @@ def train(tag: str, run: str, extra: str = "", epochs: int = 40, width: int = 32
     lg = predict(X[te], M[te], uv[te])
     te_np = te.cpu().numpy()
     pred = {"held_logits": lg, "held_scene": np.array([rows[i]["scene"] for i in te_np]),
-            "held_blob": np.array([rows[i]["blob"] for i in te_np])}
+            "held_blob": np.array([rows[i]["blob"] for i in te_np]), "held_tag": np.array([rows[i]["tag"] for i in te_np])}
     if extra:
         ec, em, er = load(extra)
         _, _, euv = targets(er)
@@ -127,17 +136,15 @@ def train(tag: str, run: str, extra: str = "", epochs: int = 40, width: int = 32
     json.dump(log, open(f"{out_dir}/train.json", "w"), indent=1)
     vol.commit()
     print({k: v for k, v in log.items() if k != "epochs"}, flush=True)
-    return {"log": log, "files": {f: open(f"{out_dir}/{f}", "rb").read() for f in ("cropnet.onnx", "preds.npz", "parity.npz", "train.json")}}
+    return {"log": log}
 
 
 @app.local_entrypoint()
 def main(tag: str = "v1", run: str = "a", extra: str = "", epochs: int = 40, width: int = 32, seed: int = 0):
+    """Launch detached; the files are on the volume when it ends:
+      modal run --detach tools/cropnet/modal_train.py --tag v1,ep1 --run b --extra look
+      modal volume get rc-cropnet models/b tools/cropnet/out/"""
     r = train.remote(tag, run, extra, epochs, width, seed)
-    out = os.path.join(HERE, "out", run)
-    os.makedirs(out, exist_ok=True)
-    for f, b in r["files"].items():
-        open(os.path.join(out, f), "wb").write(b)
     print(json.dumps({k: v for k, v in r["log"].items() if k != "epochs"}))
     for e in r["log"]["epochs"]:
         print(" ", e)
-    print("->", out)

@@ -38,6 +38,7 @@ if modal.is_local():
         image = image.add_local_file(os.path.join(os.path.expanduser(WEIGHTS), "cropnet.onnx"), remote_path="/weights/cropnet/cropnet.onnx")
 
 app = modal.App("rc-cropnet-farm", image=image)
+vol = modal.Volume.from_name("rc-cropnet", create_if_missing=True)
 
 
 @app.function(cpu=1.0, memory=3072, timeout=300, retries=1, max_containers=60)
@@ -66,29 +67,35 @@ def run_batch(jobs: list) -> list:
     return out
 
 
+@app.function(cpu=1.0, memory=4096, timeout=3600, volumes={"/vol": vol}, max_containers=2)
+def drive(batches: list, tag: str) -> dict:
+    """Runs the whole batch from inside Modal and writes rc-cropnet:/farm/<tag>.jsonl, so a run launched with
+    `modal run --detach` finishes and keeps its results when the launching machine loses its connection."""
+    results, failed = [], 0
+    for rs in run_batch.map(batches, order_outputs=False, return_exceptions=True):
+        if isinstance(rs, Exception):
+            failed += 1
+            continue
+        results += rs
+    os.makedirs("/vol/farm", exist_ok=True)
+    with open(f"/vol/farm/{tag}.jsonl", "w") as f:
+        for r in results:
+            r.pop("frames", None)
+            f.write(json.dumps(r) + "\n")
+    vol.commit()
+    return {"episodes": len(results), "failed_batches": failed, "completed": sum(bool(r.get("success")) for r in results)}
+
+
 @app.local_entrypoint()
 def main(tasks: str = "", seeds: str = "0-7", profiles: str = "public,eval", sets: str = "", tag: str = "", batch: int = 3):
+    """Launch detached and collect afterwards:
+      modal run --detach tools/cropnet/modal_farm_cn.py --tasks ... --tag X
+      modal volume get rc-cropnet farm/X.jsonl tools/cropnet/out/farm/X.jsonl"""
     sys.path.insert(0, FARM)
     from farm import expand_tasks, make_jobs, parse_seeds, parse_set
-    from report import summarise
     jobs = make_jobs(expand_tasks(tasks), parse_seeds(seeds), profiles.split(","), parse_set([s for s in sets.split(";") if s]),
                      tag, frames=False, states="none")
     batches = [jobs[i:i + batch] for i in range(0, len(jobs), batch)]
     print(f"policy files: {POLICY_FILES}; weights: {WEIGHTS or 'none'}")
-    print(f"{len(jobs)} episodes in {len(batches)} batches...", flush=True)
-    t0 = time.time(); results = []
-    for i, rs in enumerate(run_batch.map(batches, order_outputs=False, return_exceptions=True), 1):
-        if isinstance(rs, Exception):
-            print("  batch failed:", repr(rs)[:200], flush=True)
-            continue
-        results += rs
-        if i % 40 == 0 or i == len(batches):
-            print(f"  {len(results)}/{len(jobs)} done, {time.time() - t0:.0f}s", flush=True)
-    out = os.path.join(HERE, "out", "farm")
-    os.makedirs(out, exist_ok=True)
-    path = os.path.join(out, f"{tag or time.strftime('%H%M%S')}.jsonl")
-    with open(path, "w") as f:
-        for r in results:
-            r.pop("frames", None)
-            f.write(json.dumps(r) + "\n")
-    print(summarise(results, f"\n{len(results)} episodes in {time.time() - t0:.0f}s -> {path}"))
+    print(f"{len(jobs)} episodes in {len(batches)} batches -> rc-cropnet:/farm/{tag}.jsonl", flush=True)
+    print(drive.remote(batches, tag), flush=True)

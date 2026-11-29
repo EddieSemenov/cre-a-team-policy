@@ -381,7 +381,7 @@ class Planner:
         net = getattr(self, "cropnet", None)
         if net is None:
             return None
-        changed = []
+        sure = {}
         for p in free:
             if p.get("kind") or p.get("lean") or len(p.get("uv", ())) < 12:
                 continue
@@ -391,6 +391,15 @@ class Planner:
                 continue
             if r["kind"] is None or r["kind"] not in CN_KINDS or r["p"] < CN_SURE:
                 continue
+            if CN_BOLT_AGREE and (r["kind"] == "bolt") != _is_bolt(p):
+                continue                 # it may not make a bolt of what the rules call no bolt, nor the reverse
+            # The kit holds one of each part, and a part can show as two outlines (a standing bolt's head and
+            # its smeared shank): only the largest outline called a given part carries the label. The others
+            # stay with the rules, which is how they were handled before.
+            if r["part"] not in sure or len(p["uv"]) > len(sure[r["part"]][0]["uv"]):
+                sure[r["part"]] = (p, r)
+        changed = []
+        for p, r in sure.values():
             k0 = _guess_kind(p)
             before = (k0, _size_class(p, k0) if k0 else None)
             p["cn"] = {"kind": r["kind"], "size": r["size"], "p": round(r["p"], 3),
@@ -829,6 +838,11 @@ NUT_AF = {"m12": 0.018, "m16": 0.024, "m20": 0.030, "m24": 0.036, "m30": 0.046, 
 CN_SURE = 0.90
 CN_SURE_POSE = 0.90
 CN_KINDS = ("bolt", "nut", "washer")
+# The skills choose their target among "the bolts" and "the rest" as the rules split them, and are tuned to
+# that split: a standing bolt's head piece reads as a nut and is passed over, a half-hidden decoy bolt reads
+# as no bolt and the search for a leaning one goes on. So the classifier refines inside the rules' split
+# (which bolt, standing or lying; nut or washer and its size) and does not move an outline across it.
+CN_BOLT_AGREE = True
 
 
 def _cn(p):
