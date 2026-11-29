@@ -93,6 +93,17 @@ T = [
  ("Put each of the three bolts in its hole.", [G("bolt", "hole", all=True)]),
  ("Lay the washer over the middle-sized hole.", [G("washer", "hole", seat_size="m24")]),
  ("Seat both parts in the fixture: the bolt in its hole and the nut in its pocket.", [G("bolt", "hole"), G("nut", "pocket")]),
+ # two goals with a washer, and "ring" for the washer (outside analysis, 29 Nov)
+ ("Put the washer in the tray and the bolt in its hole.", [G("washer", "tray"), G("bolt", "hole")]),
+ ("Put the washer in the tray, then insert the bolt into the hole that matches its size.", [G("washer", "tray"), G("bolt", "hole")]),
+ ("Lay the washer over the M30 hole and put the nut in the tray.", [G("washer", "hole", seat_size="m30"), G("nut", "tray")]),
+ ("Place the washer flat over the M30 hole, then drop the nut into the tray.", [G("washer", "hole", seat_size="m30"), G("nut", "tray")]),
+ ("Put the ring in the tray.", [G("washer", "tray")]),
+ ("Put the large flat ring in the tray.", [G("washer", "tray", rank="max")]),
+ ("Move the flat ring to the tray and seat the bolt in its hole.", [G("washer", "tray"), G("bolt", "hole")]),
+ ("The washer goes in the tray; the bolt goes where it fits.", [G("washer", "tray"), G("bolt", "hole")]),
+ ("Put the bolt in its hole and the washer in the tray.", [G("bolt", "hole"), G("washer", "tray")]),
+ ("Drop the washer into the tray, then seat the nut where it fits.", [G("washer", "tray"), G("nut", "pocket")]),
  # others that must keep working
  ("Put the nut in its pocket after the bolt is in its hole.", [G("bolt", "hole"), G("nut", "pocket")]),
  ("Stand the bolt on its head in the tray.", [G("bolt", "tray", standing=True)]),
