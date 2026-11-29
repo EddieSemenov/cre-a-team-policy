@@ -1399,13 +1399,24 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     place_z = BLOCK_TOP + 0.0135 + 0.004                      # pad lower edge just clear of the block top
     look_p, look_R = arm.tip(LOOK_Q)
     # try approach directions until one keeps the whole arm inside the safety box
-    for ang in (0.0, math.pi / 2, -math.pi / 2, math.pi / 4, -math.pi / 4):
-        c2, s2 = math.cos(ang), math.sin(ang)
-        zn = np.r_[Rf @ np.array([c2, s2]), 0.0]
-        plan, out = self._bolt_hole_wps(zn, head_in_x, grip, Rg, grasp_z, a, bore, tip_below, place_z,
-                                        look_p, look_R, dict(info))
-        if plan is not None:
-            return plan, out
+    # The wrist camera sits 11 cm out on the tool's -x side. With the bolt's head along tool +x the tool is
+    # turned for the insertion so that the camera hangs below it and strikes the block (farm: the M24 misses
+    # with a fixture hit all had the head on that side). For the M24 the same grasp turned half a turn puts
+    # the camera on top: tried first with every heading, the nearer turn only if none of those is safe.
+    # (Not the M16: the turn costs about 54 steps per try and lost a public repetition in run #244. Not the
+    # M30: its quality fell with the turn.)
+    grasps = [(Rg, head_in_x)]
+    if head_in_x > 0 and size == "m24":
+        Rg2 = _down(gyaw + math.pi)
+        grasps.insert(0, (Rg2, float(Rg2[:2, 0] @ (-u))))
+    for Rg_k, head_k in grasps:
+        for ang in (0.0, math.pi / 2, -math.pi / 2, math.pi / 4, -math.pi / 4):
+            c2, s2 = math.cos(ang), math.sin(ang)
+            zn = np.r_[Rf @ np.array([c2, s2]), 0.0]
+            plan, out = self._bolt_hole_wps(zn, head_k, grip, Rg_k, grasp_z, a, bore, tip_below, place_z,
+                                            look_p, look_R, dict(info, camera_up=bool(head_k < 0)))
+            if plan is not None:
+                return plan, out
     info["skip"] = "no safe approach for the bolt"
     return None, info
 
