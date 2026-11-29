@@ -246,3 +246,18 @@ def side_around(start_right, goal_right, cam, points):
     that stands there."""
     diff = _diff(start_right, goal_right)
     return {i: _region(diff, cam, _ring(np.asarray(pt, float)[:2], 0.017, 0.028, 0.020)) for i, pt in enumerate(points)}
+
+
+def seen_parts(start_right, cam, points, radius=0.012):
+    """{index: share of the pixels round each table point that look like a kit part (bright, colourless)
+    in the start picture, or None out of view}. A part hidden behind the block shows the block there."""
+    g = _grey(start_right)
+    h, w = g.shape
+    out = {}
+    for i, pt in enumerate(points):
+        ring = [np.asarray(pt, float) + np.array([radius * r * math.cos(t), radius * r * math.sin(t), 0.0])
+                for r in (0.0, 0.5, 1.0) for t in np.linspace(0, 2 * math.pi, 8, endpoint=False)]
+        uv = np.round(P.project(cam[0], cam[1], RIGHT_FOVY, np.array(ring))).astype(int)
+        ok = (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
+        out[i] = float(g[uv[ok, 1], uv[ok, 0]].mean()) if ok.mean() > 0.7 else None
+    return out

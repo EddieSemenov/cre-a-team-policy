@@ -95,6 +95,7 @@ class Planner:
         self.goal_right = None
         self.right_cam = None    # its pose this episode, fitted once on the fixture
         self.side = None         # {seat: how much the goal picture differs from the start there}
+        self.side_parts = None   # [(xy, leaves, difference)] of the parts at the first look
 
     def look_chunk(self):
         qs = _interp(HOME_Q, LOOK_Q, 0.01)
@@ -400,8 +401,16 @@ class Planner:
             print(f"[picker] goal check: the part that leaves in the goal picture is taken "
                   f"({'the words chose one that stays' if pick is not None else why})", flush=True)
             return gone[0], ""
-        if pick is not None and pick.get("leaves") is False and not gone and not pick.get("lean") \
-                and max(pick["length"], pick["width"]) >= SURE_STAYS_SIZE:
+        if pick is not None and pick.get("leaves") is False and not pick.get("lean"):
+            # The words chose a part that is seen staying where it is. Small flat parts cannot be told nut from
+            # washer, so the one part of the same build (flat, or bolt) that does leave is the one meant; with
+            # none or several, the part is left alone: a decoy in a seat or the tray zeroes the episode.
+            used = [d["mem"] for d in clauses if d is not c and d["mem"] is not None]
+            alt = [p for p in ctx["free"] if p.get("leaves") is True and not p.get("lean") and _is_bolt(p) == _is_bolt(pick)
+                   and not any(_same_part(_size_key(p, c), p, m, c) for m in used)]
+            if len(alt) == 1 and c["skill"] in ("tray", "standing_tray"):
+                print("[picker] goal check: the words chose a part that stays; the one part like it that leaves is taken", flush=True)
+                return alt[0], ""
             return None, "the part the words mean stays where it is in the goal picture"
         return pick, why
 
@@ -424,13 +433,32 @@ class Planner:
                       f"{ {k: round(v, 1) for k, v in (self.side or {}).items()} }", flush=True)
             if self.side is None:
                 return
-            now = self.right_rgb if self.right_rgb is not None else self.start_right
             real = [p for p in parts if len(p.get("uv", ())) > 0]
-            sc = G.moved_parts(now, self.goal_right, self.right_cam, [np.r_[p["xy"], 0.010] for p in real])
-            for i, p in enumerate(real):
-                if sc.get(i) is not None:
-                    p["moved"] = round(float(sc[i]), 1)
-                    p["leaves"] = True if sc[i] >= MOVED_MIN else (False if sc[i] < STAYS_MAX else None)
+            if self.side_parts is None:
+                # First look: nothing has been moved, so the start picture (arm at home, as in the goal
+                # picture) shows every part where the wrist camera now sees it. A long outline is tested at
+                # its middle and near both ends: a bolt on its head is smeared away from its foot.
+                marks = []
+                for p in real:
+                    ax = p["axis"] / max(float(np.linalg.norm(p["axis"])), 1e-9)
+                    half = max(0.0, 0.5 * p["length"] - 0.015)
+                    pts = [np.r_[p["xy"] + k * half * ax, 0.010] for k in ((-1.0, 0.0, 1.0) if half > 0.008 else (0.0,))]
+                    sc = G.moved_parts(self.start_right, self.goal_right, self.right_cam, pts)
+                    seen = G.seen_parts(self.start_right, self.right_cam, pts)
+                    vals = [v for v in sc.values() if v is not None]
+                    if not vals:
+                        marks.append((np.array(p["xy"], float), None, None)); continue
+                    moved = max(vals)
+                    big = max(p["length"], p["width"]) >= SMALL_PART
+                    shown = max([v for v in seen.values() if v is not None] or [0.0]) >= SEEN_MIN
+                    # "stays" needs proof: the part is big enough to show and is seen in the start picture
+                    leaves = True if moved >= MOVED_MIN else (False if moved < STAYS_MAX and big and shown else None)
+                    marks.append((np.array(p["xy"], float), leaves, round(float(moved), 1)))
+                self.side_parts = marks
+            for p in real:      # later looks: a part still where it lay keeps its mark; one that moved has none
+                d = [float(np.linalg.norm(p["xy"] - m[0])) for m in self.side_parts]
+                if d and min(d) < 0.025:
+                    _, p["leaves"], p["moved"] = self.side_parts[int(np.argmin(d))]
         except Exception as exc:
             print(f"[picker] goal picture not read: {exc!r}", flush=True)
             self.side = None
@@ -459,17 +487,21 @@ class Planner:
                 c["seat_id"] = pre + size
                 return target, ""
             want = fills(pre)
-            other = [p for p in self._cands(c, ctx) if p is not target and p.get("leaves") is not False
-                     and not p.get("lean") and (kind != "nut" or _is_flat_nut(p)) and _size_class(p, kind) in want]
-            if len(other) == 1:
-                say(f"the {size} seat stays empty in the goal picture; taking the {kind} that fits {_size_class(other[0], kind)}")
-                c["seat_id"] = pre + _size_class(other[0], kind)
-                return other[0], ""
-            if len(want) == 1 and leaves:
+            alone = len([p for p in self._cands(c, ctx) if not p.get("lean")]) == 1 and target.get("leaves") is None
+            if len(want) == 1 and (leaves or alone):    # the part that leaves (or the only one of its kind, when
+                                                        # it cannot be seen leaving) is the goal part: size misread
                 say(f"this {kind} reads {size} but leaves, and only the {want[0]} seat fills: it is the {want[0]} {kind}")
                 target["kind"], target["size"] = kind, want[0]
                 c["seat_id"] = pre + want[0]
                 return target, ""
+            fit = [p for p in self._cands(c, ctx) if p is not target and not p.get("lean")
+                   and (kind != "nut" or _is_flat_nut(p)) and _size_class(p, kind) in want]
+            other = [p for p in fit if p.get("leaves") is True] or \
+                    ([p for p in fit if p.get("leaves") is None] if not leaves else [])
+            if len(other) == 1:
+                say(f"the {size} seat stays empty in the goal picture; taking the {kind} that fits {_size_class(other[0], kind)}")
+                c["seat_id"] = pre + _size_class(other[0], kind)
+                return other[0], ""
             if nothing and ctx["single"] and leaves:
                 say(f"no seat on the fixture fills in the goal picture: the {kind} goes to the tray")
                 c["skill"], c["seat"] = "tray", "tray"
@@ -1319,6 +1351,8 @@ RIGHT_FIT_MIN = 0.75     # overlap of the fitted fixture outline with the cyan s
 MOVED_MIN = 6.0          # grey levels between the right view now and its goal view at a part: it leaves the table
 STAYS_MAX = 2.0          # under this it stays where it is
 SURE_STAYS_SIZE = 0.045  # only a part at least this long is refused for staying (small ones barely show)
+SMALL_PART = 0.030       # under this size a part that leaves can read as staying: never called "stays"
+SEEN_MIN = 0.3           # share of part-coloured pixels at a part's place in the start picture to call it seen
 # What is left of the tip-face estimate of a standing bolt's axis after the flat-part offset, by size (58 look
 # scenes with truth; 0.9-1.0 mm median left after it, 2.2 mm at worst for the M30)
 TIP_BIAS = {"m16": np.array([0.0009, 0.0023]), "m24": np.array([0.0015, 0.0034]), "m30": np.array([0.0026, 0.0042])}
