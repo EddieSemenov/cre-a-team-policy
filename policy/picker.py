@@ -1421,7 +1421,6 @@ def _stand_flat(self, parts, fxy, Rf, tray, info, bolt, grip, Rg, grasp_z, a, he
     the arm inside its safety box (never from over the block: the tool is lower than the block top), else
     on open table where the arm has room; the upright carry takes it from there at the next look."""
     arm = self.arm
-    t0 = time.time()                     # a repetition has 90 s of planning time in all: this search gets 5
     look_p, look_R = arm.tip(LOOK_Q)
     xn = np.array([0.0, 0.0, -1.0 if head_in_x > 0 else 1.0])       # head down
     pick = [
@@ -1444,10 +1443,8 @@ def _stand_flat(self, parts, fxy, Rf, tray, info, bolt, grip, Rg, grasp_z, a, he
             (np.r_[tcp_xy - 0.06 * zn[:2], 0.32], Rp, OPEN, MAX_D, 0),
             (look_p, look_R, OPEN, MAX_D, 0),
         ]
-    for ang in (0.0, math.pi / 4, -math.pi / 4, math.pi / 3, -math.pi / 3, math.pi / 2, -math.pi / 2,
-                math.pi / 12, -math.pi / 12, math.pi / 6, -math.pi / 6, 5 * math.pi / 12, -5 * math.pi / 12):
-        if time.time() - t0 > 2.5:
-            break
+    # (each try costs a full path check; the lists are kept short so that the search stays within a few seconds)
+    for ang in (0.0, math.pi / 4, -math.pi / 4, math.pi / 3, -math.pi / 3, math.pi / 2, -math.pi / 2):
         zn = np.r_[Rf @ np.array([math.cos(ang), math.sin(ang)]), 0.0]
         plan, out = self._execute(route(tray, zn, 0.004), dict(info))
         if plan is not None:
@@ -1457,14 +1454,12 @@ def _stand_flat(self, parts, fxy, Rf, tray, info, bolt, grip, Rg, grasp_z, a, he
     others = [p for p in parts if p is not bolt and not p.get("lean")]
     room = lambda c: min([float(np.linalg.norm(p["xy"] - c)) - 0.5 * p["length"] for p in others] or [1.0])
     home = np.array([0.60, -0.26])
-    spots = [grip] + [grip + k * (home - grip) / max(float(np.linalg.norm(home - grip)), 1e-9) for k in (0.08, 0.16)] + [home]
+    spots = [grip, grip + 0.10 * (home - grip) / max(float(np.linalg.norm(home - grip)), 1e-9), home]
     spots = [c for c in spots if float(np.linalg.norm(c - fxy)) > 0.24 and room(c) > 0.07
-             and 0.40 <= c[0] <= 0.80 and -0.46 <= c[1] <= 0.30]
+             and 0.40 <= c[0] <= 0.80 and -0.46 <= c[1] <= 0.30][:2]
     for spot in spots:
         out_dir = math.atan2(spot[1], spot[0])
-        for off in (0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0):
-            if time.time() - t0 > 5.0:
-                return None, info
+        for off in (0.0, 45.0, -45.0):
             h = out_dir + math.radians(off)
             zn = np.array([math.cos(h), math.sin(h), 0.0])
             plan, out = self._execute(route(spot, zn, 0.0), dict(info, mode="stand_up", spot=spot.round(3).tolist()))
