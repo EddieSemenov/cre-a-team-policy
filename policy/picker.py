@@ -976,13 +976,14 @@ def _staged_open(width, settle=0):
             + [last] * 2), r
 
 
-def _staged_close(width):
+def _staged_close(width, ramp=None):
     """Gripper commands, one per step, to close on a flat part without knocking it: quickly to CLOSE_PRE past
     its width, then about 3 mm per step until the pads press, then shut. Fingers thrown shut from fully open
     hit a washer hard enough to lift it 5 mm and leave it tilted 5 to 10 degrees in the hand."""
     r = _grip_read(width)
     a, b = r + GRIP_PER_M * CLOSE_PRE, r - GRIP_PER_M * 0.002
-    return [a] * CLOSE_WAIT + [a + (b - a) * i / CLOSE_RAMP for i in range(1, CLOSE_RAMP + 1)] + [CLOSED]
+    ramp = ramp or CLOSE_RAMP
+    return [a] * CLOSE_WAIT + [a + (b - a) * i / ramp for i in range(1, ramp + 1)] + [CLOSED]
 
 
 CLOSE_PRE, CLOSE_WAIT, CLOSE_RAMP = 0.027, 4, 10
@@ -1519,7 +1520,12 @@ Planner._plan_unlean = _plan_unlean
 
 
 WASHER_SOFT_CLOSE = True # False: the old grasp (pads pressed on the table, fingers thrown shut)
-WASHER_GRASP_Z = 0.1355  # pad tips 2 mm above the table once closed on a 60 mm washer (they are 133.6 mm below the TCP)
+# Pad tips 0.4 mm above the table once closed on a 60 mm washer (they are 133.6 mm below the TCP), and the pads
+# brought in at 1.2 mm per step: the washer stays flat on the table (16 washers with truth: tilt in the hand 0.3
+# degrees mean, 1.1 at most; with the tips 2 mm up and 3 mm per step 1.2 and 3.4, and one washer in 120 that
+# tilted 8 degrees, caught the block on the way down and was squeezed out of the pads).
+WASHER_TIP_CLEAR = 0.0004
+WASHER_CLOSE_RAMP = 24
 WASHER_GRASP_SETTLE = 6
 WASHER_STAGED = True     # False: the old release (4 mm up, fingers thrown open)
 WASHER_SETTLE = 4        # steps the arm stands over the hole before the fingers start to open
@@ -1571,13 +1577,13 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     look_p, look_R = arm.tip(LOOK_Q)
     info.update(mode="washer_hole", washer=(xy.round(3).tolist(), round(od, 3)), size=size, bore=bore.round(3).tolist())
     if WASHER_SOFT_CLOSE:
-        grasp_z = WASHER_GRASP_Z
+        grasp_z = _pad_tip(WASHER_OD.get(size, od)) + WASHER_TIP_CLEAR
         release_z = BLOCK_TOP + 0.004 + grasp_z
         wps = [
             (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
             (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
             (np.r_[xy, grasp_z], Rg, OPEN, SLOW_D, WASHER_GRASP_SETTLE),
-            (np.r_[xy, grasp_z], Rg, _staged_close(WASHER_OD.get(size, od)), SLOW_D, 8),
+            (np.r_[xy, grasp_z], Rg, _staged_close(WASHER_OD.get(size, od), WASHER_CLOSE_RAMP), SLOW_D, 8),
         ]
     else:
         wps = [
