@@ -83,7 +83,10 @@ _EXCL_AFTER = re.compile(
 _NATURAL = re.compile(
     r"\bwhere (?:it|they) (?:fits?|belongs?|goes|go|should (?:go|be|sit))\b|\bfor (?:its|their) (?:own )?size\b|"
     r"\bin(?:to)? (?:its|their) (?:own |proper |right )?(?:place|seat|spot|slot)s?\b|\bto (?:its|their) (?:place|seat)s?\b|"
-    r"\bwhere (?:it|they) (?:is|are) meant to (?:go|be)\b")
+    r"\bwhere (?:it|they) (?:is|are) meant to (?:go|be)\b|"
+    r"\b(?:in|into|to|at|on|onto)? ?(?:its|their|the) (?:own |proper |right |correct |matching |designated )?"
+    r"(?:place|seat|spot|slot|position|home)s?(?: (?:for|made for|meant for) (?:it|them))?\b|"
+    r"\b(?:on|onto|in|into|to) the (?:fixture|block|jig)\b")
 
 
 def _reorder(low):
@@ -182,6 +185,12 @@ def parse_instruction(text):
             pending.append({"kind": kind, "seat": None, "rank": q["rank"], "size": q["size"], "near": near,
                             "all": bool(every), "other": q["other"], "standing": False, "over": False, "ref": [],
                             "_at": i})
+            cnt = [j for j, w in enumerate(words) if w in ("two", "2", "both", "pair")]
+            rk = [j for j, w in enumerate(words) if w in RANK_OF]
+            if base.endswith("s") and q["rank"] in ("min", "max") and near is None and cnt and rk \
+                    and cnt[-1] < rk[-1] and "of" not in words[rk[-1]:]:      # not "the smaller of the two bolts"
+                # "the two smaller bolts": the smallest, then the smaller of what is left (of three)
+                pending.append(dict(pending[-1], rank="mid", ref=[]))
             boundary = i + 1
         elif base == "qnatural":
             if pending:                                 # "the nut where it fits": the seat its kind has on the fixture
@@ -236,12 +245,13 @@ def parse_instruction(text):
             # did these; dropping the part loses the second goal. It goes to the tray if the part before it
             # did, else to the seat its kind has on the fixture.
             last = clauses[-1]["seat"] if clauses else None
-            natural = {"bolt": "hole", "nut": "pocket"}
+            natural = {"bolt": "hole", "nut": "pocket", "washer": "tray"}
             for m in pending:
-                seat = "tray" if last == "tray" else natural.get(m["kind"])
-                if seat is None:
-                    continue
-                m["seat"], m["ref"] = seat, list(refs)
+                m["seat"], m["ref"], m["fallback"] = ("tray" if last == "tray" else natural[m["kind"]]), list(refs), True
+                clauses.append(m)
+        else:                                           # "stand the bolt upright": the tray, standing
+            for m in pending:
+                m["seat"], m["standing"], m["fallback"] = "tray", m["kind"] == "bolt", True
                 clauses.append(m)
     elif pending_seat is not None and not clauses:
         clauses.append({"kind": None, "seat": pending_seat[0], "rank": None, "size": None, "near": None, "all": False,
@@ -274,6 +284,18 @@ def parse_instruction(text):
             out.append(c)
     for c in out:
         c.pop("_seat_at", None)
+    if not out:
+        # Never no clause when a part is named (an instruction that parses to nothing scores exactly 0):
+        # each kind named, in order, to the seat its kind has (bolt to hole, nut to pocket, washer to tray).
+        seen = []
+        for t in toks:
+            k = KINDS.get(t[:-2] if t.endswith("'s") else t)
+            if k and k not in seen:
+                seen.append(k)
+        if "qexcl" not in toks or seen:
+            out = [{"kind": k, "seat": {"bolt": "hole", "nut": "pocket", "washer": "tray"}[k], "rank": None, "size": None,
+                    "near": None, "all": False, "other": False, "standing": False, "over": False, "ref": [],
+                    "fallback": True} for k in seen]
     # a bolt that goes "through the washer" into a hole needs the washer over that hole first
     for n, c in enumerate(out):
         if c["kind"] == "bolt" and c["seat"] == "hole" and ("washer" in c["ref"] or len(out) == 2):

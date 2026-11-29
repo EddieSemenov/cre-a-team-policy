@@ -1,0 +1,16 @@
+name: tests
+on: [push, pull_request]
+jobs:
+  parser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Instruction styles (seats by fit, groups, ordering, exclusions)
+        run: python tests/test_parse_styles.py
+      - name: Stress instructions
+        run: python tests/test_parse_stress.py
+      - name: Parts named without a seat word
+        run: python tests/test_parse_elliptical.py
