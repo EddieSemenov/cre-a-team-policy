@@ -1173,6 +1173,38 @@ def _lies_flat(p, cp, cR, fovy):
     return ang > 20.0 or wf > 1.15 * wn or wf < 0.026
 
 
+def _reads_standing(p, arm):
+    """A bolt on its head is smeared straight away from the camera. An outline that points within 25
+    degrees of that line and fits no lying bolt is read as standing: not a lying M16 (52 to 68 mm long,
+    a 16 mm stick), and, from 80 mm up, not one whose far end is the wider one or narrower than 26 mm (the
+    tray skill's test for a lying M24). Truth set, 624 bolt outlines, together with the length rule:
+    standing M16 13 of 24, M24 15 of 18, M30 75 of 88 read standing (length rule alone 9, 8, 12); lying
+    bolts read lying 146 of 169, 194 of 210, 109 of 115 (147, 198, 113). A wrong reading costs one try:
+    the next one takes the other reading."""
+    if len(p.get("uv", ())) < 12:
+        return False
+    cp, cR = arm.camera(LOOK_Q)
+    P2 = P.to_plane(cp, cR, arm.cam_fovy, p["uv"], 0.012)[:, :2]
+    c = P2.mean(0)
+    u = c - cp[:2]
+    u = u / max(float(np.linalg.norm(u)), 1e-9)
+    ax = p["axis"] / max(float(np.linalg.norm(p["axis"])), 1e-9)
+    if math.degrees(math.acos(min(1.0, abs(float(ax @ u))))) >= 25.0:
+        return False
+    pr, pe = (P2 - c) @ u, (P2 - c) @ np.array([-u[1], u[0]])
+    lo, hi = float(pr.min()), float(pr.max())
+    third = (hi - lo) / 3
+    near, far = pe[pr < lo + third], pe[pr > hi - third]
+    wn = float(np.ptp(near)) if len(near) > 3 else 0.0
+    wf = float(np.ptp(far)) if len(far) > 3 else 0.0
+    L = p["length"]
+    if 0.052 <= L <= 0.068 and min(wn, wf) < 0.022:
+        return False
+    if L >= 0.080 and (wf > 1.15 * wn or wf < 0.026):
+        return False
+    return True
+
+
 def _task_washer(p):
     """The M33 washer (60 mm ring): the only washer a task moves to the tray."""
     if p.get("kind"):
@@ -1565,7 +1597,8 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None
     L = bolt["length"]
     size = _bolt_size(bolt)
     length, head_h, d, _ = BOLTS[size]
-    not_lying = (bolt["pose"] != "lying") if bolt.get("pose") else L < 0.75 * (length + head_h)
+    not_lying = (bolt["pose"] != "lying") if bolt.get("pose") else \
+        (L < 0.75 * (length + head_h) or _reads_standing(bolt, arm))
     last = getattr(self, "stand_last", None)
     if last is not None and np.linalg.norm(bolt["xy"] - last[0]) < 0.03:
         not_lying = not last[1]               # the last try left it where it was: take the other reading
