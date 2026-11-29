@@ -193,6 +193,62 @@ def find_leaners(rgb, cyan, cam_pos, cam_R, fovy, fxy, Rf, face_x=0.125, half_y=
     return out
 
 
+# The fixture as two boxes in its own frame (m; origin at the footprint centre on the table, from
+# assets/fixture/fixture_v3.json): the 115 mm block and the 22 mm tray in front of it.
+FIX_BOXES = tuple(np.array([(x, y, z) for x in xr for y in yr for z in (0.0, h)]) for xr, yr, h in
+                  (((-0.026, 0.125), (-0.115, 0.115), 0.115), ((-0.125, -0.026), (-0.115, 0.115), 0.022)))
+
+
+def fixture_outline_mask(cam_pos, cam_R, fovy, x, y, yaw, shape, org=(0.0, 0.0)):
+    """What the fixture's silhouette looks like in the image when it stands at (x, y, yaw): the two boxes
+    projected and filled, anti-aliased (0..255) so that the overlap changes smoothly with the pose."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    R = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+    m = np.zeros(shape, np.uint8)
+    for B in FIX_BOXES:
+        uv = project(cam_pos, cam_R, fovy, B @ R.T + np.array([x, y, 0.0])) - 0.5 - np.asarray(org, float)   # pixel centres
+        hull = cv2.convexHull(uv.astype(np.float32)).reshape(-1, 2)
+        cv2.fillConvexPoly(m, np.round(hull * 16).astype(np.int32), 255, lineType=cv2.LINE_AA, shift=4)
+    return m
+
+
+def fit_fixture(blob, cam_pos, cam_R, fovy, xy, yaw):
+    """Refine the fixture pose by matching its known shape to the cyan outline: slide and turn the model
+    until its silhouette covers the seen one (smallest area of mismatch). Uses every outline pixel, so it
+    is good to a fraction of a pixel, and it has no bias to calibrate. Returns (xy, yaw, mismatch 0..1)."""
+    cnts, _ = cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts:
+        return np.asarray(xy, float), float(yaw), 1.0
+    x0, y0, w, h = cv2.boundingRect(max(cnts, key=cv2.contourArea))
+    pad = 12
+    u0, v0 = max(x0 - pad, 0), max(y0 - pad, 0)
+    u1, v1 = min(x0 + w + pad, W), min(y0 + h + pad, H)
+    seen = np.zeros((v1 - v0, u1 - u0), np.uint8)
+    cv2.drawContours(seen, [max(cnts, key=cv2.contourArea) - np.array([u0, v0])], -1, 255, -1)   # holes filled
+    seen_f = seen.astype(np.float32)
+    area = max(float(seen_f.sum()), 1.0)
+
+    def cost(p):
+        m = fixture_outline_mask(cam_pos, cam_R, fovy, p[0], p[1], p[2], seen.shape, (u0, v0))
+        return float(np.abs(m.astype(np.float32) - seen_f).sum()) / area
+
+    p = np.array([xy[0], xy[1], yaw], float)
+    best = cost(p)
+    step = np.array([0.004, 0.004, math.radians(1.0)])
+    while step[0] > 0.0002:
+        moved = False
+        for i in range(3):
+            for sgn in (1.0, -1.0):
+                q = p.copy(); q[i] += sgn * step[i]
+                c = cost(q)
+                if c < best - 1e-9:
+                    p, best, moved = q, c, True
+                    break
+        if not moved:
+            step *= 0.5
+    return p[:2], float(p[2]), best
+
+
 def find_fixture_pose(cyan, cam_pos, cam_R, fovy, z=0.0):
     """Fixture footprint centre (xy) and yaw from the cyan mask, projected on the plane at height z."""
     n, lab, stats, _ = cv2.connectedComponentsWithStats(cyan)

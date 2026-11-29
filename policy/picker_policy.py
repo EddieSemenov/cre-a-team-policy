@@ -53,6 +53,7 @@ class PickerPolicy(Policy):
         if self.plan is None:
             t = time.time()
             try:
+                self.planner.look_q = (obs.get("proprio") or {}).get("joint_pos")   # where the arm really is at this look
                 plan, info = self.planner.plan(_rgb(obs["images"]["wrist"]), obs.get("instruction", ""))
             except Exception as exc:  # never crash the repetition
                 plan, info = None, {"error": repr(exc)}
@@ -72,6 +73,11 @@ class PickerPolicy(Policy):
                 held = self.planner.holding(_rgb(obs["images"]["wrist"]), (obs.get("proprio") or {}).get("gripper"))
             except Exception:
                 held = True
+            try:
+                if held:       # a staged opening follows the width this grasp reads, not the nominal one
+                    self.planner.trim_release(self.plan[k:], (obs.get("proprio") or {}).get("gripper"))
+            except Exception:
+                pass
             print(f"[picker] ep={ep} step={step} grasp check: {'held' if held else 'EMPTY, abort'}", flush=True)
             if not held:
                 self.plan, self.plan_start, k = abort, step, 0

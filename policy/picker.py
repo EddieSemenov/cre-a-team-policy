@@ -49,6 +49,54 @@ FOOT_HALF = np.array([0.125, 0.115])   # fixture footprint half-size (m)  # tray
 FLAT_BIAS = np.array([0.0038, 0.0017])   # measured bias of the blob centre of a flat part at the look pose
 
 
+# Where the seats are. The fixture pose comes from a rectangle fitted to the cyan outline on the table plane;
+# the block is 115 mm high, so its outline is pushed away from the camera by an amount that depends on where
+# the fixture stands and how it is turned: the centre is off by 5.6 mm median, 7.8 at p90 (760 looks with
+# truth). perception.fit_fixture slides the fixture's known shape over the outline instead. Only the seat
+# targets (pockets, bolt holes, a washer over a hole) use that pose: everything tuned in the rectangle's
+# frame (the tray, leaning bolts, a washer onto a standing bolt) keeps the old one.
+SEAT_FIT_MISMATCH = 0.25   # share of the outline the model leaves unexplained, above which the fit is not used
+SEAT_FIT_SHIFT = 0.015     # a fit further than this from the rectangle estimate is not used either (m)
+SEAT_BIAS = np.array([0.0002, 0.0007])   # what is left of the fit's error on 757 look scenes (median 0.9 mm before, 0.5 after)
+# A flat part's blob is its top face. Projected on that face's plane its centre is off by the same
+# 1.9, 3.3 mm for every size and place (347 nuts, 0.5 mm median left); on the fixed 12 mm plane the M36 nut
+# is 8.8 mm off.
+NUT_TOP = {"m24": 0.0215, "m30": 0.0256, "m36": 0.031}
+NUT_TOP_BIAS = np.array([0.0019, 0.0033])
+WASHER_T = {"m12": 0.0025, "m16": 0.003, "m20": 0.003, "m33": 0.005}    # washer thickness: where its top face is
+
+
+# Where the camera is when it looks. The arm is still coming to rest when the picture is taken: the joints are
+# 0.003 to 0.004 rad short of the look pose, by a different amount after a pick-and-place than after the first
+# look move, so what the look pose says a pixel shows is 1 to 2.5 mm off, and the second part of a task is
+# placed that much worse than the first (nuts picked after another move: 2.1 to 2.7 mm off their pocket in the
+# hand, 1.0 on a first look). The seat frame and the flat-part centres use the camera pose of the joints as
+# measured at the look (proprio), with the offsets left with that camera (937 look scenes with truth: fixture
+# 0.54 mm median, nut centres 0.45, washer centres 0.31).
+SEAT_CAM_JOINTS = True       # False: the look pose as planned, with the offsets measured for it
+LOOK_Q_MAX_OFF = 0.02        # measured joints further than this from the look pose are not used (rad)
+SEAT_BIAS_Q = np.array([-0.0001, -0.0006])
+NUT_TOP_BIAS_Q = np.array([0.0009, 0.0022])
+WASHER_TOP_BIAS_Q = np.array([0.0014, 0.0023])
+
+
+def _top_centre(self, part, z, kind="nut"):
+    """Centre of a flat part from its outline on the plane of its top face, at height z."""
+    cam = getattr(self, "seat_cam", None)
+    if cam is not None:
+        return P.to_plane(cam[0], cam[1], self.arm.cam_fovy, part["uv"], z)[:, :2].mean(0) \
+            - (NUT_TOP_BIAS_Q if kind == "nut" else WASHER_TOP_BIAS_Q)
+    cp, cR = self.arm.camera(LOOK_Q)
+    return P.to_plane(cp, cR, self.arm.cam_fovy, part["uv"], z)[:, :2].mean(0) - NUT_TOP_BIAS
+
+
+def _nut_centre(self, nut, size):
+    """Centre of a flat pocket nut, from its outline on the plane of its top face (see NUT_TOP)."""
+    if size not in NUT_TOP or len(nut.get("uv", ())) < 12:
+        return _centre(nut)
+    return _top_centre(self, nut, NUT_TOP[size])
+
+
 def _centre(p):
     """Centre of a flat part on the table: the blob centre less the measured bias, or the exact position
     when whoever built the part list knows it (`xy_true`: the farm's oracle mode, never the camera)."""
@@ -198,6 +246,25 @@ class Planner:
         c, s = math.cos(fyaw), math.sin(fyaw)
         Rf = np.array([[c, -s], [s, c]])
         tray = fxy + Rf @ TRAY_OFFSET
+        self.seat_pose, self.seat_cam = None, None
+        try:        # the camera where the measured joints put it (see SEAT_CAM_JOINTS)
+            lq = np.asarray(getattr(self, "look_q", None), float) if getattr(self, "look_q", None) is not None else None
+            if SEAT_CAM_JOINTS and lq is not None and lq.shape == (6,) and np.isfinite(lq).all() \
+                    and np.abs(_wrap(lq - LOOK_Q)).max() < LOOK_Q_MAX_OFF:
+                self.seat_cam = arm.camera(LOOK_Q + _wrap(lq - LOOK_Q))
+                info["look_off"] = round(float(np.abs(_wrap(lq - LOOK_Q)).max()), 4)
+        except Exception:
+            self.seat_cam = None
+        self.look_q = None       # one look, one reading
+        try:        # the fixture's known shape fitted to its outline: the frame the seat targets are measured in
+            scp, scR = self.seat_cam if self.seat_cam is not None else (cp, cR)
+            sxy, syaw, miss = P.fit_fixture(cyan, scp, scR, arm.cam_fovy, fxy, fyaw)
+            if miss < SEAT_FIT_MISMATCH and np.linalg.norm(sxy - fxy) < SEAT_FIT_SHIFT and abs(_wrap(syaw - fyaw)) < 0.06:
+                self.seat_pose = (np.asarray(sxy, float) - (SEAT_BIAS_Q if self.seat_cam is not None else SEAT_BIAS),
+                                  np.array([[math.cos(syaw), -math.sin(syaw)], [math.sin(syaw), math.cos(syaw)]]))
+            info["seat_fit"] = (round(float(miss), 3), (np.asarray(sxy) - fxy).round(4).tolist())
+        except Exception:
+            pass
         # ignore anything already lying in the tray
         parts = [p for p in parts if not (abs((Rf.T @ (p["xy"] - tray))[0]) < 0.07 and abs((Rf.T @ (p["xy"] - tray))[1]) < 0.13)]
         on_fixture = lambda p: bool(np.all(np.abs(Rf.T @ (p["xy"] - fxy)) < FOOT_HALF + 0.012))
@@ -244,8 +311,13 @@ class Planner:
                 last = dict(info, skip=why)
                 continue
             base = dict(info, clause=clauses.index(c))
+            # nothing is placed after this part: what is done to it cannot disturb a later step
+            base["last"] = bool(not c["all"] and not c.get("n_parts") and all(x["placed"] or x is c for x in todo))
             if c.get("seat_size"):
                 base["seat_size"] = c["seat_size"]
+            if c["kind"] == "bolt" and ("washer" in (c.get("ref") or []) or any(
+                    d is not c and d["kind"] == "washer" and d["seat"] == "hole" for d in clauses)):
+                base["through_washer"] = True
                 if c.get("seat_bolt"):                  # "the hole for the biggest bolt": of the bolts on the table
                     bolts = sorted((p for p in free if _is_bolt(p) and not p.get("lean")), key=_bolt_size)
                     if len(bolts) >= (3 if c["seat_bolt"] == "mid" else 2):
@@ -288,6 +360,21 @@ class Planner:
             last = dict(info, skip="all placed")        # done: hold still, never touch what is left on the table
         last["seen"], last["skips"] = seen, skips
         return None, last
+
+    def trim_release(self, actions, grip):
+        """Called with the gripper reading at the grasp check: a staged opening is planned for the reading the
+        part's nominal width gives (release_ref); shift its steps by what this grasp reads instead."""
+        ref = getattr(self, "release_ref", None)
+        if ref is None or grip is None or not (0.05 < float(grip) < 0.95) or abs(float(grip) - ref) > GRIP_TRIM_MAX:
+            return
+        for a in actions:
+            if 0.0 < a["gripper"] < 1.0:
+                a["gripper"] = float(a["gripper"] + float(grip) - ref)
+
+    def _seat(self, fxy, Rf):
+        """Origin and axes to measure seat positions from: the fitted fixture pose when this look has one."""
+        sp = getattr(self, "seat_pose", None)
+        return sp if sp is not None else (fxy, Rf)
 
     # ------------------------------------------------------------------ clauses: which part, and is it done
 
@@ -551,6 +638,7 @@ class Planner:
         pos0, R0 = arm.tip(q)
         closed_at, check = None, None
         self.checks = []
+        self.release_ref = info.get("release_ref")     # the gripper reading the staged opening was planned for
         for pos, R, grip, speed, hold in wps:
             seg, ok = self._cartesian(q, pos0, R0, pos, R, speed)
             if not ok:
@@ -563,7 +651,10 @@ class Planner:
                 # just lifted the part: stop here, look at the fingers, and abort if they came up empty
                 qs += [q] * 3; grips += [CLOSED] * 3
                 check = (len(qs) - 1, q.copy(), pos.copy())
-            if grip == CLOSED and (g == OPEN or (info.get("narrow") and g > 0.25)):
+            if isinstance(grip, (tuple, list)):       # a staged opening: one step per value, standing at this waypoint
+                qs += [q] * len(grip); grips += [float(v) for v in grip]
+                grip = float(grip[-1])
+            if grip == CLOSED and g != CLOSED:
                 closed_at = pos[2]
             g = grip
             qs += [q] * hold; grips += [g] * hold
@@ -872,6 +963,88 @@ def _near_yaw(target, cur, period):
     return cur + ((target - cur + period / 2) % period - period / 2)
 
 
+# Letting go over a seat. The scorer starts its 6-step hold as soon as the part is free of the fingers, at rest
+# and inside the pass tolerance, and Q is the lowest sample of that hold. A part let go a few millimetres up is
+# measured while it is still coming down (a washer sinks about 1.4 mm per step: 30 of 32 washers over a hole
+# were limited by height, mean Q 0.39), and fingers thrown open push it sideways. So the part is brought to
+# rest on its seat and the fingers are opened in stages: it stays between the pads until it lies there.
+# Gripper reading (= command, 0 shut .. 1 open) with a part of this width (m) between the pads, measured; with
+# no part the pads open 1 mm per 0.0066 of command (command steps held 12 control steps each).
+GRIP_READ = ((0.016, 0.144), (0.030, 0.240), (0.036, 0.289), (0.046, 0.357), (0.055, 0.418), (0.060, 0.444))
+GRIP_PER_M = 6.6
+# The fingers give: the pads stay on a held part until the command is this far past the held reading (a washer
+# resting on the block let go between readings 0.513 and 0.519, held at 0.444).
+GRIP_SLACK = 0.072
+GRIP_TRIM_MAX = 0.03     # a grasp reading further than this from the planned one is not used to shift the opening
+STAGED_FIRST, STAGED_LAST = 0.001, 0.006     # opening past the part's width: first, and at the end of the ramp (m)
+STAGED_WAIT, STAGED_RAMP = 3, 4              # steps at the first opening (one to get there, two waiting), steps of the ramp
+
+
+def _grip_read(width):
+    """The gripper reading with a part of this width held."""
+    w, r = zip(*GRIP_READ)
+    return float(np.interp(width, w, r) + GRIP_PER_M * (max(width - w[-1], 0.0) + min(width - w[0], 0.0)))
+
+
+def _staged_open(width, settle=0):
+    """(gripper commands, one per step, that let a part of this width go gently; the held reading they assume):
+    shut while the arm settles, the pads 1 mm off the part for 2 steps, a ramp to 6 mm over 4 steps, 2 more
+    steps there. The grip loosens before the pads leave, so a part held a little high slides down onto its seat."""
+    r = _grip_read(width)
+    first, last = r + GRIP_SLACK + GRIP_PER_M * STAGED_FIRST, r + GRIP_SLACK + GRIP_PER_M * STAGED_LAST
+    return ([CLOSED] * settle + [first] * STAGED_WAIT + [first + (last - first) * i / STAGED_RAMP for i in range(1, STAGED_RAMP + 1)]
+            + [last] * 2), r
+
+
+def _staged_close(width, ramp=None):
+    """Gripper commands, one per step, to close on a flat part without knocking it: quickly to CLOSE_PRE past
+    its width, then about 3 mm per step until the pads press, then shut. Fingers thrown shut from fully open
+    hit a washer hard enough to lift it 5 mm and leave it tilted 5 to 10 degrees in the hand."""
+    r = _grip_read(width)
+    a, b = r + GRIP_PER_M * CLOSE_PRE, r - GRIP_PER_M * 0.002
+    ramp = ramp or CLOSE_RAMP
+    return [a] * CLOSE_WAIT + [a + (b - a) * i / ramp for i in range(1, ramp + 1)] + [CLOSED]
+
+
+CLOSE_PRE, CLOSE_WAIT, CLOSE_RAMP = 0.027, 4, 10
+# How far below the TCP the pad tips are, by the gap between the pads (m; measured, no part): they swing lower
+# as the fingers close. A held part's gap is its width less 2.5 mm of give.
+PAD_TIPS = ((0.0019, 0.1381), (0.0108, 0.1379), (0.0172, 0.1376), (0.0249, 0.1372), (0.0356, 0.1363), (0.0450, 0.1353),
+            (0.0490, 0.1348), (0.0575, 0.1336), (0.0726, 0.1309), (0.1013, 0.1238), (0.1273, 0.1144))
+
+
+# A part closed on sits between the pads, and that point is not the TCP: 0.7 mm along the finger axis (the same
+# in every grasp, sd 0.01 mm) and about 0.4 mm back along the other (48 nuts and washers with truth: a part is
+# (-0.4, +0.7) mm from the TCP in the tool's x, y, and lands (-0.5, +0.6) mm off its seat). The placement aims
+# that point at the seat, not the TCP. Only for the last part of a task: on every part it cost 6 completions in
+# 960 two-goal episodes, all in the step after it (a bolt put in next to a nut seated 0.6 mm elsewhere).
+PAD_CENTRE = np.array([-0.0005, 0.0006])
+PAD_CENTRE_ALWAYS = False
+
+
+def _held_at(R, xy):
+    """Where the TCP goes (xy) so that a part held with tool rotation R is centred on xy."""
+    return np.asarray(xy, float) - R[:2, :2] @ PAD_CENTRE
+
+
+def _pad_tip(width):
+    """Pad tips below the TCP with a part of this width between the pads."""
+    g, t = zip(*PAD_TIPS)
+    return float(np.interp(width - 0.0025, g, t))
+
+
+# A nut into its pocket. Held by its lower half and let go above the pocket mouth it falls 10 to 15 mm and comes
+# to rest where the fall leaves it (24 nuts with truth: 1.17 mm off the pocket centre in the hand, 1.55 mm at
+# rest; Q 0.71), and the pads, which reach as low as the nut's underside, press on the block top to get there
+# (150 to 209 N at the TCP with an M24 nut). Held by its upper half, the nut goes down into the pocket until it
+# is just off the floor and is let go in stages: it rests where the arm put it and the pads stay off the block.
+NUT_STAGED = True        # False: the old release (pads at the nut's underside, dropped from the pocket mouth)
+POCKET_DEPTH = {"m24": 0.010, "m30": 0.013, "m36": 0.015}
+NUT_GRIP_CLEAR = 0.0015  # pad tips this far above the block top when the nut stands on the pocket floor (m)
+NUT_REST = 0.0005        # the nut's lower face above the pocket floor when it is let go (m)
+NUT_SETTLE = 8           # steps the arm stands in the pocket before the fingers start to open
+
+
 def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info, target=None):
     """Pick the nut (the biggest roundish part) and drop it into the hex pocket that matches its size."""
     arm = self.arm
@@ -897,7 +1070,9 @@ def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info, target=None):
         nut = _select(round_parts, "nut", low, fxy)
     af = _nut_af(nut)
     size = "m24" if af < 0.041 else ("m30" if af < 0.0505 else "m36")
-    pocket = fxy + Rf @ POCKETS[size][0]
+    exact = nut.get("xy_true") is not None                   # the farm's oracle: positions are true already
+    sxy, sR = (fxy, Rf) if exact else self._seat(fxy, Rf)
+    pocket = sxy + sR @ POCKETS[size][0]
     info.update(mode="nut_pocket", nut=(nut["xy"].round(3).tolist(), round(af, 3)), size=size,
                 pocket=pocket.round(3).tolist())
     _, Rl = arm.tip(LOOK_Q)
@@ -909,12 +1084,34 @@ def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info, target=None):
         ax = nut["axis"]
         gyaw = _near_yaw(math.atan2(ax[1], ax[0]) + math.pi / 2, cur, math.pi)
     # pocket flats face the fixture's +-y: finger-open axis along fixture y, nearest of the 60 deg options
-    pyaw = _near_yaw(fyaw + math.pi / 2, gyaw, math.pi / 3)
+    syaw = fyaw if exact or NUT_STAGED is False else math.atan2(sR[1, 0], sR[0, 0])
+    pyaw = _near_yaw(syaw + math.pi / 2, gyaw, math.pi / 3)
     grasp_z = 0.134   # pads close just above the table instead of pressing into it
     release_z = BLOCK_TOP + 0.0075 + (0.0015 + PAD_C + PAD_HALF)  # nut just above the pocket mouth, finger links off the block
-    xy = _centre(nut)
+    xy = _centre(nut) if exact else _nut_centre(self, nut, size)
     Rg, Rp = _down(gyaw), _down(pyaw)
     look_p, look_R = arm.tip(LOOK_Q)
+    if NUT_STAGED:
+        width = NUT_AF[size]
+        grasp_z = _pad_tip(width) + POCKET_DEPTH[size] + NUT_GRIP_CLEAR      # the pads take the nut's upper half
+        rest_z = BLOCK_TOP - POCKET_DEPTH[size] + NUT_REST + grasp_z
+        stages, info["release_ref"] = _staged_open(width, settle=NUT_SETTLE)
+        if not exact and (info.get("last") or PAD_CENTRE_ALWAYS):
+            pocket = _held_at(Rp, pocket)
+        wps = [
+            (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
+            (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
+            (np.r_[xy, grasp_z], Rg, OPEN, SLOW_D, 4),
+            (np.r_[xy, grasp_z], Rg, _staged_close(width), SLOW_D, 6),
+            (np.r_[xy, release_z + 0.08], Rg, CLOSED, SLOW_D * 1.5, 0),
+            (np.r_[pocket, release_z + 0.08], Rp, CLOSED, MAX_D, 0),
+            (np.r_[pocket, rest_z + 0.022], Rp, CLOSED, SLOW_D, 0),
+            (np.r_[pocket, rest_z], Rp, stages, SLOW_D * 0.25, 0),               # down into the pocket
+            (np.r_[pocket, rest_z + 0.01], Rp, stages[-1], SLOW_D * 0.2, 0),     # straight up, slowly at first
+            (np.r_[pocket, release_z + 0.08], Rp, OPEN, MAX_D, 0),
+            (look_p, look_R, OPEN, MAX_D, 0),
+        ]
+        return self._execute(wps, info)
     wps = [
         (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
         (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
@@ -1121,7 +1318,14 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     u = (tip - head) / max(np.linalg.norm(tip - head), 1e-6)       # head -> tip, on the table
     s_grip = head_h + 0.0135 + 0.004                                 # just below the head, clear of it
     grip = head + u * s_grip
-    bore = fxy + Rf @ bore_local
+    # The fitted seat frame is used for the M16 only: on the farm it raised the M16's quality in its hole
+    # (0.59 -> 0.77) and lowered the M24's (0.77 -> 0.60) and the M30's (0.59 -> 0.33), whose insertion was
+    # tuned on the old frame and is set by how the bolt drops, not by where the hole is taken to be.
+    # A bolt that goes through a washer uses the frame the washer was laid in, whatever its size: the two
+    # must meet on one axis.
+    old_frame = bolt.get("head_true") is not None or (size != "m16" and not info.get("through_washer"))
+    sxy, sR = (fxy, Rf) if old_frame else self._seat(fxy, Rf)
+    bore = sxy + sR @ bore_local
     info.update(mode="bolt_hole", bolt=(grip.round(3).tolist(), round(L, 3)), size=size, bore=bore.round(3).tolist())
     # lying grasp: approach down, finger-open axis across the bolt, TCP x along the bolt
     _, Rl = arm.tip(LOOK_Q)
@@ -1275,8 +1479,6 @@ def _plan_topple(self, part, fxy, info):
 
 # A flat part's outline is its top face: projected on that face's plane its centre is off by the same
 # (1.9, 3.3) mm for every nut and washer (1230 parts on 760 look scenes, 0.4-0.8 mm left after it).
-NUT_TOP_BIAS = np.array([0.0019, 0.0033])
-WASHER_T = {"m12": 0.0025, "m16": 0.003, "m20": 0.003, "m33": 0.005}    # washer thickness: where its top face is
 ON_BOLT_DOWN = 0.015     # how far below the bolt's tip the washer is carried before it is let go (m)
 
 
@@ -1516,6 +1718,17 @@ def _plan_unlean(self, part, parts, info):
 Planner._plan_unlean = _plan_unlean
 
 
+WASHER_SOFT_CLOSE = True # False: the old grasp (pads pressed on the table, fingers thrown shut)
+# Pad tips 0.4 mm above the table once closed on a 60 mm washer (they are 133.6 mm below the TCP), and the pads
+# brought in at 1.2 mm per step: the washer stays flat on the table (16 washers with truth: tilt in the hand 0.3
+# degrees mean, 1.1 at most; with the tips 2 mm up and 3 mm per step 1.2 and 3.4, and one washer in 120 that
+# tilted 8 degrees, caught the block on the way down and was squeezed out of the pads).
+WASHER_TIP_CLEAR = 0.0004
+WASHER_CLOSE_RAMP = 24
+WASHER_GRASP_SETTLE = 6
+WASHER_STAGED = True     # False: the old release (4 mm up, fingers thrown open)
+WASHER_SETTLE = 4        # steps the arm stands over the hole before the fingers start to open
+WASHER_REST = 0.0005     # how far above the block top the washer's lower face is when it is let go (m)
 WASHERS = [(0.024, "m12"), (0.030, "m16"), (0.037, "m20"), (0.060, "m33")]   # outer diameter -> size
 WASHER_PLACE_FIX = np.array([-0.0015, 0.0065])   # measured washer landing bias over 6 seeds
 WASHER_BORE = {"m12": "m16", "m16": "m16", "m20": "m16", "m33": "m30"}       # the hole each one lies over
@@ -1546,6 +1759,13 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     hole = info.get("seat_size") if info.get("seat_size") in BOLTS else WASHER_BORE[size]   # the hole the instruction names
     bore = fxy + Rf @ BOLTS[hole][3] + WASHER_PLACE_FIX
     xy = _centre(w)
+    if getattr(self, "seat_pose", None) is not None and not w.get("kind") and len(w.get("uv", ())) >= 12:
+        # With the fitted fixture pose and the washer picked at the centre of its top face, both ends of the
+        # move are within a millimetre; WASHER_PLACE_FIX only made up for the 6 mm the old pick point was off.
+        sxy, sR = self.seat_pose
+        bore = sxy + sR @ BOLTS[hole][3]
+        xy = _top_centre(self, w, WASHER_T.get(size, 0.004), "washer")
+        info["seat_fit_used"] = True
     _, Rl = arm.tip(LOOK_Q)
     cur = math.atan2(Rl[1, 1], Rl[0, 1])
     ax = w["axis"]
@@ -1555,18 +1775,44 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     release_z = BLOCK_TOP + 0.004 + grasp_z      # washer bottom just above the block top
     look_p, look_R = arm.tip(LOOK_Q)
     info.update(mode="washer_hole", washer=(xy.round(3).tolist(), round(od, 3)), size=size, bore=bore.round(3).tolist())
-    wps = [
-        (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
-        (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
-        (np.r_[xy, grasp_z], Rg, OPEN, SLOW_D, 2),
-        (np.r_[xy, grasp_z], Rg, CLOSED, SLOW_D, 14),
+    if WASHER_SOFT_CLOSE:
+        grasp_z = _pad_tip(WASHER_OD.get(size, od)) + WASHER_TIP_CLEAR
+        release_z = BLOCK_TOP + 0.004 + grasp_z
+        wps = [
+            (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
+            (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
+            (np.r_[xy, grasp_z], Rg, OPEN, SLOW_D, WASHER_GRASP_SETTLE),
+            (np.r_[xy, grasp_z], Rg, _staged_close(WASHER_OD.get(size, od), WASHER_CLOSE_RAMP), SLOW_D, 8),
+        ]
+    else:
+        wps = [
+            (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
+            (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
+            (np.r_[xy, grasp_z], Rg, OPEN, SLOW_D, 2),
+            (np.r_[xy, grasp_z], Rg, CLOSED, SLOW_D, 14),
+        ]
+    wps += [
         (np.r_[xy, release_z + 0.08], Rg, CLOSED, SLOW_D * 1.5, 0),
         (np.r_[bore, release_z + 0.08], Rg, CLOSED, MAX_D, 0),
-        (np.r_[bore, release_z], Rg, CLOSED, SLOW_D, 6),
-        (np.r_[bore, release_z], Rg, OPEN, SLOW_D, 14),
-        (np.r_[bore, release_z + 0.08], Rg, OPEN, MAX_D, 0),
-        (look_p, look_R, OPEN, MAX_D, 0),
     ]
+    if WASHER_STAGED:
+        rest_z = BLOCK_TOP + WASHER_REST + grasp_z
+        stages, info["release_ref"] = _staged_open(WASHER_OD.get(size, od), settle=WASHER_SETTLE)
+        if info.get("seat_fit_used") and (info.get("last") or PAD_CENTRE_ALWAYS):
+            bore = _held_at(Rg, bore)
+        wps += [
+            (np.r_[bore, rest_z + 0.012], Rg, CLOSED, SLOW_D, 0),
+            (np.r_[bore, rest_z], Rg, stages, SLOW_D * 0.25, 0),
+            (np.r_[bore, rest_z + 0.01], Rg, stages[-1], SLOW_D * 0.2, 0),       # straight up, slowly at first
+            (np.r_[bore, release_z + 0.08], Rg, OPEN, MAX_D, 0),
+        ]
+    else:
+        wps += [
+            (np.r_[bore, release_z], Rg, CLOSED, SLOW_D, 6),
+            (np.r_[bore, release_z], Rg, OPEN, SLOW_D, 14),
+            (np.r_[bore, release_z + 0.08], Rg, OPEN, MAX_D, 0),
+        ]
+    wps.append((look_p, look_R, OPEN, MAX_D, 0))
     return self._execute(wps, info)
 
 
