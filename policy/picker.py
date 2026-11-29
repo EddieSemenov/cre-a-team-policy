@@ -237,6 +237,8 @@ class Planner:
                 last = dict(info, skip=why)
                 continue
             base = dict(info, clause=clauses.index(c))
+            if c.get("seat_size"):
+                base["seat_size"] = c["seat_size"]
             for k in COUNTERS:                          # the skills count their tries on the planner: per clause
                 setattr(self, k, c["count"].get(k, 0))
             if c["skill"] == "tray":
@@ -244,7 +246,8 @@ class Planner:
                 if c["count"]["tray_tries"] > TRAY_TRIES and not ctx["single"]:
                     plan, out = None, dict(base, skip="tray: out of tries")
                 else:
-                    plan, out = self._plan_tray(parts, low, tray, Rf, base, target=target, want=c["kind"] or "bolt")
+                    plan, out = self._plan_tray(parts, low, tray, Rf, base, target=target,
+                                                want=c["kind"] or _guess_kind(target) or "bolt")
             elif c["skill"] == "standing_tray":
                 plan, out = self._plan_bolt_standing_tray(free, fxy, fyaw, Rf, tray, base, target=target)
             elif c["skill"] == "nut_pocket":
@@ -288,6 +291,14 @@ class Planner:
         """The parts a clause may mean, before its size or position words are applied. wide: everything
         that could be of the kind, for counting what is left on the table."""
         free, kind = ctx["free"], c["kind"]
+        if kind is None and c["skill"] in ("tray", "standing_tray"):
+            # The instruction names no kind ("the two parts", "both parts", "it"). A decoy or a piece of
+            # clutter in a seat scores 0, so such a clause moves something only when there is nothing to
+            # confuse it with: exactly as many parts on the table as it names, judged once, at first sight.
+            if c.get("none_ok") is None:
+                want_n = c.get("n_parts") or (None if c["all"] else 1)
+                c["none_ok"] = want_n is not None and len(ctx["parts"]) == want_n
+            return list(free) if c["none_ok"] else []
         if c["skill"] == "tray":
             kind = kind or "bolt"
             pool = ctx["parts"] if ctx["single"] else free
@@ -1211,7 +1222,8 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     size = min(WASHERS, key=lambda t: abs(t[0] - od))[1]
     if w.get("kind") == "washer" and w.get("size") in WASHER_BORE:
         size = w["size"]
-    bore = fxy + Rf @ BOLTS[WASHER_BORE[size]][3] + WASHER_PLACE_FIX
+    hole = info.get("seat_size") if info.get("seat_size") in BOLTS else WASHER_BORE[size]   # the hole the instruction names
+    bore = fxy + Rf @ BOLTS[hole][3] + WASHER_PLACE_FIX
     xy = _centre(w)
     _, Rl = arm.tip(LOOK_Q)
     cur = math.atan2(Rl[1, 1], Rl[0, 1])
