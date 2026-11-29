@@ -472,6 +472,8 @@ def clause_skill(c):
         return "standing_tray" if c.get("standing") and kind in ("bolt", None) else "tray"
     if seat == "pocket":
         return "nut_pocket" if kind in ("nut", None) else None
+    if seat == "on_bolt":
+        return "washer_on_bolt" if kind == "washer" else None
     if seat == "hole":
         if kind == "washer":
             return "washer_hole"

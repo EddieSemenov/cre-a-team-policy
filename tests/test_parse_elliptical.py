@@ -23,7 +23,7 @@ T = [
  ("Put the bolt and the nut in their seats on the fixture.", ["bolt_hole", "nut_pocket"]),
  ("Seat the bolt and the nut.", ["bolt_hole", "nut_pocket"]),
  ("Insert the bolt nearer the tray into the hole that matches its size.", ["bolt_hole"]),
- ("Slide the washer over the standing bolt.", [None]),
+ ("Slide the washer over the standing bolt.", ["washer_on_bolt"]),   # has a skill since 29 Nov 01:10
  ("Put the washer in the tray.", ["tray"]),
  ("Lay the washer over the hole that matches the bolt, then insert the bolt through the washer into its hole.", ["washer_hole", "bolt_hole"]),
 ]
