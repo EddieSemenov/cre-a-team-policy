@@ -1328,13 +1328,14 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
             return plan, out
     # An M16 on its head is never knocked over (the knock loses it: 0 of 48 two-bolt episodes with a standing
     # M16): it is laid down the same way. Read from a thin outline that points away from the camera, or from a
-    # stub too short for a lying M16, away from the face bolts lean on.
+    # stub too short for a lying M16, away from the face bolts lean on. (Under 50 mm only: a lying M16 seen
+    # 51 mm long and pointing at the camera was laid down and lost in an M16-through-washer episode.)
     loc16 = Rf.T @ (bolt["xy"] - fxy)
     at_face = LEAN_FACE_X - 0.015 < loc16[0] < LEAN_FACE_X + 0.075 and abs(loc16[1]) < 0.13
     if not bolt.get("pose") and not bolt.get("lean") and bolt["width"] < 0.021 and len(bolt.get("uv", ())) >= 12 \
             and getattr(self, "lay_tries", 0) < LAY_TRIES and not at_face \
             and not (last is not None and np.linalg.norm(bolt["xy"] - last) < 0.03) \
-            and (_reads_standing(bolt, arm) or bolt["length"] < 0.62 * sum(BOLTS["m16"][:2])):
+            and ((_reads_standing(bolt, arm) and bolt["length"] < 0.050) or bolt["length"] < 0.62 * sum(BOLTS["m16"][:2])):
         self.lay_last = np.array(bolt["xy"], float)
         plan, out = _plan_laydown(self, bolt, parts, fxy, Rf, dict(info), sizes=("m16",))
         if plan is not None:
