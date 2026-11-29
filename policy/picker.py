@@ -208,7 +208,10 @@ class Planner:
         lean_used = max([c["count"].get("lean_tries", 0) for c in clauses if c["kind"] in ("bolt", None)] or [0])
         if "bolt" in low and lean_used < LEAN_TRIES:
             seen_bolts = sum(1 for p in free if _is_bolt(p))
-            if seen_bolts < _bolts_named(low):
+            # ... or names a bolt size that no bolt in sight has ("the M16 bolt" beside a lying M24)
+            sized = {c["size"] for c in clauses if c["kind"] in ("bolt", None) and c.get("size") in BOLTS}
+            unseen = any(not any(_is_bolt(p) and _bolt_size(p) == sz for p in free) for sz in sized)
+            if seen_bolts < _bolts_named(low) or unseen:
                 for ln in P.find_leaners(rgb, cyan, cp, cR, arm.cam_fovy, fxy, Rf)[:1]:
                     lp = {"lean": True, "xy": fxy + Rf @ np.array([LEAN_FACE_X + LEAN_AXIS_OUT, ln["y"]]),
                           "lean_y": ln["y"], "axis": Rf[:, 0].copy(), "length": 0.050, "width": 0.016, "hexness": 0.0,
