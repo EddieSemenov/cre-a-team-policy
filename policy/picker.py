@@ -136,6 +136,7 @@ class Planner:
         self.stand_tries = 0
         self.lean_tries = 0
         self.lay_tries = 0
+        self.empty_at = None     # where a bolt grasp for a hole last came up empty
         self.lay_last = None     # where a bolt was when laying it down was last tried
         self.laid = None         # (where, size) a standing bolt was laid on its side
         self.clauses = None      # the instruction as ordered clauses, each with its own state (see plan)
@@ -288,12 +289,25 @@ class Planner:
             # ... or names a bolt size that no bolt in sight has ("the M16 bolt" beside a lying M24)
             sized = {c["size"] for c in clauses if c["kind"] in ("bolt", None) and c.get("size") in BOLTS}
             unseen = any(not any(_is_bolt(p) and _bolt_size(p) == sz for p in free) for sz in sized)
-            if seen_bolts < _bolts_named(low) or unseen:
+            # ... or shows a scrap of a bolt at the face bolts lean on (the underside of a leaning bolt's head: the
+            # judged run of 06:28 knocked such a scrap, then closed on air twice, 590 steps), or has just come up
+            # empty on a bolt there
+            def at_face(xy):
+                loc = Rf.T @ (np.asarray(xy, float) - fxy)
+                return LEAN_FACE_X - 0.015 < loc[0] < LEAN_FACE_X + 0.075 and abs(loc[1]) < 0.13
+            scraps = [p for p in free if not p.get("kind") and not p.get("lean") and p["length"] < 0.036
+                      and p["length"] >= 1.5 * max(p["width"], 1e-3) and at_face(p["xy"])]
+            empty = getattr(self, "empty_at", None)
+            if seen_bolts < _bolts_named(low) or unseen or scraps or (empty is not None and at_face(empty)):
                 for ln in P.find_leaners(rgb, cyan, cp, cR, arm.cam_fovy, fxy, Rf)[:1]:
                     lp = {"lean": True, "xy": fxy + Rf @ np.array([LEAN_FACE_X + LEAN_AXIS_OUT, ln["y"]]),
                           "lean_y": ln["y"], "axis": Rf[:, 0].copy(), "length": 0.050, "width": 0.016, "hexness": 0.0,
                           "mean_r": 0.0, "af_hex": 0.0, "hex_corner": None, "px": ln["px"],
                           "uv": np.zeros((0, 2), int), "fix": (fxy, Rf)}
+                    # scraps of that same bolt are not parts of their own
+                    gone = [p for p in scraps if abs((Rf.T @ (p["xy"] - fxy))[1] - ln["y"]) < 0.045]
+                    free = [p for p in free if not any(p is g for g in gone)]
+                    parts = [p for p in parts if not any(p is g for g in gone)]
                     free.append(lp); parts.append(lp)
         if not parts:        # an empty table and no bolt leaning on the block either
             return None, info
@@ -362,7 +376,8 @@ class Planner:
                                     "key": _size_key(target, c),
                                     "size": target.get("size") if target.get("kind") else None,
                                     "count": len(self._cands(c, ctx, wide=True)),
-                                    "others": [np.array(p["xy"], float) for p in parts if p is not target]}
+                                    "others": [np.array(p["xy"], float) for p in parts if p is not target],
+                                    "xy": np.array(target["xy"], float), "mode": out["mode"]}
                 return plan, out
             skips.append(out.get("skip") or ("unsafe" if out.get("unsafe") else ("ik_fail" if "ik_fail" in out else "?")))
             last = out
@@ -460,6 +475,8 @@ class Planner:
         now one part fewer of its kind on the table, the clause is placed. If it came up but is still on the
         table somewhere (dropped), only that same part may be taken again: never its neighbour."""
         pend, self.pending = getattr(self, "pending", None), None
+        if pend is not None and pend["held"] is False and pend.get("mode") in ("bolt_hole", "lean_hole"):
+            self.empty_at = pend.get("xy")              # the fingers came up empty there: the next try must differ
         if pend is None or pend["held"] is False or pend["clause"] >= len(clauses):
             return
         c = clauses[pend["clause"]]
@@ -1358,6 +1375,10 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     lat = d / 2
     depth = 0.138 - (0.024 / 0.067) * lat      # pad tips swing lower as the fingers close
     grasp_z = depth + 0.002
+    empty = getattr(self, "empty_at", None)
+    if empty is not None and np.linalg.norm(bolt["xy"] - empty) < 0.015:
+        grasp_z = depth + 0.001                 # it came up empty here: this try goes 1 mm lower
+        info["after_empty"] = True
     a = grasp_z - d / 2                         # TCP -> bolt axis, along the approach
     head_in_x = float(Rg[:2, 0] @ (-u))         # >0: the head lies along TCP +x
     tip_below = (length + head_h) - s_grip                   # tip below the grip point once vertical
