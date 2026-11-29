@@ -1361,7 +1361,8 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     # must meet on one axis.
     # Every bolt is aimed in the fitted seat frame. Truth on 200 fresh look scenes (29 Nov, tools/frame_truth.py):
     # the fitted frame is 0.6 mm off at the median and never over 3 mm; the plain frame 4.5 mm, two in three over 3 mm.
-    old_frame = bolt.get("head_true") is not None
+    # (The M30 keeps the plain frame: on 32 fresh seeds the fitted one gained it nothing and added a protective stop.)
+    old_frame = bolt.get("head_true") is not None or (size == "m30" and not info.get("through_washer"))
     sxy, sR = (fxy, Rf) if old_frame else self._seat(fxy, Rf)
     bore = sxy + sR @ bore_local
     info.update(mode="bolt_hole", bolt=(grip.round(3).tolist(), round(L, 3)), size=size, bore=bore.round(3).tolist())
