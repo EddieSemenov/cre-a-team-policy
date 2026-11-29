@@ -269,9 +269,9 @@ class Planner:
         parts = [p for p in parts if not (abs((Rf.T @ (p["xy"] - tray))[0]) < 0.07 and abs((Rf.T @ (p["xy"] - tray))[1]) < 0.13)]
         on_fixture = lambda p: bool(np.all(np.abs(Rf.T @ (p["xy"] - fxy)) < FOOT_HALF + 0.012))
         info["parts"] = len(parts)
-        if not parts:
-            return None, info
         low = _normalise(instruction)
+        if not parts and "bolt" not in low:
+            return None, info
         info["instruction"] = low
         free = [p for p in parts if not on_fixture(p)]
         for p in free:                       # an M24 or M30 on its head against the block: a bolt, not a nut
@@ -285,13 +285,18 @@ class Planner:
         lean_used = max([c["count"].get("lean_tries", 0) for c in clauses if c["kind"] in ("bolt", None)] or [0])
         if "bolt" in low and lean_used < LEAN_TRIES:
             seen_bolts = sum(1 for p in free if _is_bolt(p))
-            if seen_bolts < _bolts_named(low):
+            # ... or names a bolt size that no bolt in sight has ("the M16 bolt" beside a lying M24)
+            sized = {c["size"] for c in clauses if c["kind"] in ("bolt", None) and c.get("size") in BOLTS}
+            unseen = any(not any(_is_bolt(p) and _bolt_size(p) == sz for p in free) for sz in sized)
+            if seen_bolts < _bolts_named(low) or unseen:
                 for ln in P.find_leaners(rgb, cyan, cp, cR, arm.cam_fovy, fxy, Rf)[:1]:
                     lp = {"lean": True, "xy": fxy + Rf @ np.array([LEAN_FACE_X + LEAN_AXIS_OUT, ln["y"]]),
                           "lean_y": ln["y"], "axis": Rf[:, 0].copy(), "length": 0.050, "width": 0.016, "hexness": 0.0,
                           "mean_r": 0.0, "af_hex": 0.0, "hex_corner": None, "px": ln["px"],
                           "uv": np.zeros((0, 2), int), "fix": (fxy, Rf)}
                     free.append(lp); parts.append(lp)
+        if not parts:        # an empty table and no bolt leaning on the block either
+            return None, info
         # The instruction as ordered clauses (parse.py): which part goes to which seat. Each clause keeps its
         # own tries and a "placed" flag; a clause that is placed is never run again, on any part.
         todo = [c for c in clauses if c["skill"]]
