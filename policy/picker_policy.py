@@ -17,6 +17,7 @@ from rc_sdk.policy import Policy
 
 from .kin import Arm
 from .picker import Planner
+from . import cropnet
 
 HERE = Path(__file__).resolve().parent
 MAX_ATTEMPTS = 7
@@ -31,6 +32,10 @@ def _rgb(b64: str) -> np.ndarray:
 class PickerPolicy(Policy):
     def load(self) -> None:
         self.planner = Planner(Arm(HERE / "arm.json"))
+        t = time.time()
+        self.planner.cropnet = cropnet.load()       # None without the model file: the rules stand alone
+        print(f"[picker] crop classifier: {'loaded' if self.planner.cropnet is not None else 'none, rules only'} "
+              f"{time.time() - t:.2f}s", flush=True)
         self.look = self.planner.look_chunk()
         self.look_steps = len(self.look)
         self.episode = None

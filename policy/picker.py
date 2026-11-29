@@ -276,6 +276,7 @@ class Planner:
         free = [p for p in parts if not on_fixture(p)]
         for p in free:                       # an M24 or M30 on its head against the block: a bolt, not a nut
             _mark_big_leaner(p, fxy, Rf, cp, cR, arm.cam_fovy)
+        info["cn"] = self._second_opinion(rgb, free)
         for p in free:                       # a bolt on its head in the open: sized by its tip face, not its smear
             if (size := _stand_size(p, arm)) is not None:
                 p["stands"] = size
@@ -372,6 +373,31 @@ class Planner:
             last = dict(info, skip="all placed")        # done: hold still, never touch what is left on the table
         last["seen"], last["skips"] = seen, skips
         return None, last
+
+    def _second_opinion(self, rgb, free):
+        """Ask the crop classifier about every outline off the fixture and keep its label on the part where
+        it is sure (see CN_SURE). Returns what it changed, for the run log: (rules' label, its label, how
+        sure) for each outline where the two differ. Without a model nothing is asked and nothing changes."""
+        net = getattr(self, "cropnet", None)
+        if net is None:
+            return None
+        changed = []
+        for p in free:
+            if p.get("kind") or p.get("lean") or len(p.get("uv", ())) < 12:
+                continue
+            try:
+                r = net.read(rgb, p["uv"])
+            except Exception:
+                continue
+            if r["kind"] is None or r["kind"] not in CN_KINDS or r["p"] < CN_SURE:
+                continue
+            k0 = _guess_kind(p)
+            before = (k0, _size_class(p, k0) if k0 else None)
+            p["cn"] = {"kind": r["kind"], "size": r["size"], "p": round(r["p"], 3),
+                       "pose": r["pose"] if r["p_pose"] >= CN_SURE_POSE else None}
+            if before != (r["kind"], r["size"]):
+                changed.append((before[0], before[1], r["kind"], r["size"], p["cn"]["pose"], round(r["p"], 2)))
+        return changed
 
     def trim_release(self, actions, grip):
         """Called with the gripper reading at the grasp check: a staged opening is planned for the reading the
@@ -795,12 +821,36 @@ def _bolts_named(low):
 # decide from the outline.
 NUT_AF = {"m12": 0.018, "m16": 0.024, "m20": 0.030, "m24": 0.036, "m30": 0.046, "m36": 0.055}
 
+# The crop classifier (cropnet.py) is a second opinion on what an outline is. plan() asks it about every
+# outline off the fixture and keeps its answer on the part ("cn") only where it is at least CN_SURE of the
+# part; its pose is kept only where it is CN_SURE_POSE of that too. A kept answer replaces the rules of
+# thumb below (kind, size, standing or lying); everywhere else, and whenever the model file is missing or
+# does not load, the rules decide as before. CN_KINDS: the kinds it may name.
+CN_SURE = 0.90
+CN_SURE_POSE = 0.90
+CN_KINDS = ("bolt", "nut", "washer")
+
+
+def _cn(p):
+    """The crop classifier's label for this outline where it is sure, else None. A part labelled by the
+    part list itself (oracle) or marked as leaning on the block keeps that."""
+    c = p.get("cn")
+    return c if c and not p.get("kind") and not p.get("lean") else None
+
+
+def _cn_pose(p):
+    """"lying" or "standing" where the classifier is sure this is a bolt in that pose, else None."""
+    c = _cn(p)
+    return c["pose"] if c is not None and c["kind"] == "bolt" and c.get("pose") in ("lying", "standing") else None
+
 
 def _is_bolt(p):
     if p.get("lean"):
         return True
     if p.get("kind"):
         return p["kind"] == "bolt"
+    if (c := _cn(p)) is not None:
+        return c["kind"] == "bolt"
     return p["length"] >= 2.1 * max(p["width"], 1e-3) or p["length"] >= 0.075
 
 
@@ -808,6 +858,8 @@ def _is_kind(p, kind):
     """Is this part of the named kind? Without a label only bolt / not-bolt can be told apart."""
     if p.get("kind") and not p.get("lean"):
         return p["kind"] == kind
+    if (c := _cn(p)) is not None:
+        return c["kind"] == kind
     return _is_bolt(p) if kind == "bolt" else not _is_bolt(p)
 
 
@@ -816,6 +868,8 @@ def _bolt_size(p):
         return p.get("lean_size", "m16")
     if p.get("size") in BOLTS:
         return p["size"]
+    if (c := _cn(p)) is not None and c["kind"] == "bolt":
+        return c["size"]
     if p.get("stands"):
         return p["stands"]
     L = p["length"]
@@ -835,6 +889,11 @@ def _is_flat_nut(p):
     which look almost square from above and used to be sized as small flat nuts."""
     if p.get("kind"):
         return p["kind"] == "nut" and p.get("pose", "flat") == "flat" and p.get("size") in POCKETS
+    if (c := _cn(p)) is not None:
+        if c["kind"] != "nut":
+            return False
+        if c.get("pose") in ("flat", "on_edge"):
+            return c["pose"] == "flat" and c["size"] in POCKETS
     if _is_bolt(p) or p["length"] > 1.25 * max(p["width"], 1e-3):
         return False
     af = _nut_af(p)
@@ -854,6 +913,11 @@ def _is_edge_nut(p):
     square-ish blob with weak hexagon corners (not a washer ring, which has almost none)."""
     if p.get("kind"):
         return p["kind"] == "nut" and p.get("pose") == "on_edge"
+    if (c := _cn(p)) is not None:
+        if c["kind"] != "nut":
+            return False
+        if c.get("pose") in ("flat", "on_edge"):
+            return c["pose"] == "on_edge"
     if _is_bolt(p):
         return False
     rect = 0.036 < p["length"] < 0.062 and 0.018 < p["width"] < 0.036 and p["length"] > 1.3 * p["width"]
@@ -873,7 +937,7 @@ def _is_big_edge_nut(p):
 def _is_dim_nut(p):
     """A small square-ish blob with weak corners. In the look data this is a washer or a small flat nut far
     more often than a nut on its edge (80 against 5), so it counts as a nut only when no other nut is seen."""
-    if p.get("kind") or _is_bolt(p) or _is_flat_nut(p):
+    if p.get("kind") or _cn(p) is not None or _is_bolt(p) or _is_flat_nut(p):
         return False
     return 0.024 < p["length"] < 0.045 and 0.012 <= p.get("hexness", 0.0) < 0.024 \
         and p["length"] <= 1.3 * p["width"]
@@ -912,6 +976,8 @@ def _guess_kind(p):
         return "bolt"
     if p.get("kind"):
         return p["kind"]
+    if (c := _cn(p)) is not None:
+        return c["kind"]
     if _is_bolt(p):
         return "bolt"
     if _is_flat_nut(p) or (_is_edge_nut(p) and not _is_dim_nut(p)):
@@ -956,6 +1022,8 @@ def _surely(p, kind):
     always have (over 0.0155). Smaller ones read alike."""
     if p.get("kind"):
         return p["kind"] == kind
+    if (c := _cn(p)) is not None:
+        return c["kind"] == kind
     if _is_bolt(p) or max(p["length"], p["width"]) < 0.026:
         return False
     h = p.get("hexness", 0.0)
@@ -966,6 +1034,8 @@ def _size_class(p, kind):
     """The kit size a part looks like: its label, else from the outline."""
     if p.get("kind") == kind and p.get("size") and not p.get("lean"):
         return p["size"]
+    if (c := _cn(p)) is not None and c["kind"] == kind:
+        return c["size"]
     if kind == "bolt":
         return _bolt_size(p)
     if kind == "nut":
@@ -1344,7 +1414,8 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
         return None, info
     # A lying bolt in shadow can read up to ~30% short, so only a clearly short outline means it is
     # leaning or standing. Knock that over once (not counted as a placement try), then pick it lying.
-    not_lying = (bolt["pose"] != "lying") if bolt.get("pose") else L < 0.62 * (length + head_h)
+    not_lying = (bolt["pose"] != "lying") if bolt.get("pose") else \
+        ((_cn_pose(bolt) != "lying") if _cn_pose(bolt) else L < 0.62 * (length + head_h))
     if not_lying and getattr(self, "hole_knocks", 0) < 1:
         self.hole_knocks = getattr(self, "hole_knocks", 0) + 1
         info["skip"] = "bolt not lying flat"
@@ -1562,6 +1633,8 @@ def _reads_standing(p, arm, far_width=False):
     lost 3 episodes where a standing M24 must be told from a lying M16.)"""
     if len(p.get("uv", ())) < 12:
         return False
+    if not far_width and (pose := _cn_pose(p)) is not None:
+        return pose == "standing"                    # the crop classifier is sure of the pose
     cp, cR = arm.camera(LOOK_Q)
     P2 = P.to_plane(cp, cR, arm.cam_fovy, p["uv"], 0.012)[:, :2]
     c = P2.mean(0)
@@ -1590,6 +1663,8 @@ def _stand_size(p, arm):
     right; the misses read small (a bolt seen in pieces)."""
     if p.get("kind") or p.get("lean") or not _is_bolt(p):
         return None
+    if (pose := _cn_pose(p)) is not None:            # the crop classifier is sure of bolt, size and pose
+        return _cn(p)["size"] if pose == "standing" else None
     wf = _reads_standing(p, arm, far_width=True)
     if wf is False:
         return None
@@ -1600,6 +1675,8 @@ def _task_washer(p):
     """The M33 washer (60 mm ring): the only washer a task moves to the tray."""
     if p.get("kind"):
         return p["kind"] == "washer"
+    if (c := _cn(p)) is not None:
+        return c["kind"] == "washer" and c["size"] == "m33"
     od = max(p["length"], p["width"])
     return (not _is_bolt(p)) and 0.052 <= od <= 0.066 and p["length"] <= 1.2 * max(p["width"], 1e-3) \
         and p.get("hexness", 0.0) < 0.0155
@@ -2112,7 +2189,7 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None
     size = _bolt_size(bolt)
     length, head_h, d, _ = BOLTS[size]
     not_lying = (bolt["pose"] != "lying") if bolt.get("pose") else \
-        (L < 0.75 * (length + head_h) or _reads_standing(bolt, arm))
+        ((_cn_pose(bolt) != "lying") if _cn_pose(bolt) else (L < 0.75 * (length + head_h) or _reads_standing(bolt, arm)))
     last = getattr(self, "stand_last", None)
     if last is not None and np.linalg.norm(bolt["xy"] - last[0]) < 0.03:
         not_lying = not last[1]               # the last try left it where it was: take the other reading

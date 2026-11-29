@@ -1,0 +1,56 @@
+"""The crop classifier is a second opinion: with no model file the policy loads and the rules decide exactly as
+before; a label is followed only where the classifier is sure. Needs numpy and opencv (not in CI).
+  python3 tests/test_cropnet_fallback.py [policy repo root]"""
+import os, sys, tempfile
+root = next((a for a in sys.argv[1:] if not a.startswith("-")), os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, root); sys.path.insert(0, os.path.join(root, "rc_sdk"))
+import numpy as np
+from policy import picker as K, cropnet
+def part(L, W, h=0.0, **kw):
+    return dict({"length": L, "width": W, "hexness": h, "xy": np.array([0.6, -0.3]), "axis": np.array([1.0, 0.0]),
+                 "uv": np.zeros((0, 2), int), "mean_r": W / 2}, **kw)
+cn = lambda kind, size, pose=None: {"kind": kind, "size": size, "pose": pose, "p": 0.95}
+checks = []
+# no model file: load() gives None, and a broken file gives None too (never an exception)
+with tempfile.TemporaryDirectory() as d:
+    os.environ["RC_WEIGHTS_DIR"] = d
+    checks.append(("no model file -> None", cropnet.load() is None))
+    os.makedirs(os.path.join(d, "cropnet"))
+    open(os.path.join(d, "cropnet", "cropnet.onnx"), "wb").write(b"not a model")
+    checks.append(("broken model file -> None", cropnet.load() is None))
+    from policy.picker_policy import PickerPolicy
+    pol = PickerPolicy(); pol.load()
+    checks.append(("policy loads with a broken model file, rules only", pol.planner.cropnet is None))
+    checks.append(("no model: nothing asked", pol.planner._second_opinion(np.zeros((360, 640, 3), np.uint8), [part(0.06, 0.016)]) is None))
+# without a label the rules are untouched
+stub, long_ = part(0.045, 0.030), part(0.118, 0.033)
+checks += [("rules: a short fat outline is no bolt", K._is_bolt(stub) is False), ("rules: 118 mm is an M30", K._bolt_size(long_) == "m30")]
+# with a sure label the label decides
+b = part(0.045, 0.030, cn=cn("bolt", "m24", "standing"))
+checks += [("label: bolt", K._is_bolt(b) and K._guess_kind(b) == "bolt"), ("label: size", K._bolt_size(b) == "m24" and K._size_class(b, "bolt") == "m24"),
+           ("label: standing", K._cn_pose(b) == "standing")]
+n = part(0.046, 0.045, 0.004, cn=cn("nut", "m30", "flat"))
+checks += [("label: flat pocket nut", K._is_flat_nut(n) and not K._is_edge_nut(n) and K._guess_kind(n) == "nut" and K._size_class(n, "nut") == "m30")]
+w = part(0.046, 0.045, 0.03, cn=cn("washer", "m33"))
+checks += [("label: washer, not a nut", not K._is_flat_nut(w) and K._guess_kind(w) == "washer" and K._task_washer(w) and K._surely(w, "washer"))]
+# the part list's own label (oracle) and a leaning mark outrank the classifier
+o = part(0.118, 0.033, kind="bolt", size="m30", cn=cn("nut", "m36", "flat"))
+checks += [("oracle label outranks", K._is_bolt(o) and K._bolt_size(o) == "m30"),
+           ("leaning mark outranks", K._bolt_size(part(0.05, 0.04, lean=True, lean_size="m24", cn=cn("nut", "m24"))) == "m24")]
+# CN_KINDS empty or thresholds over 1 switch it off: _second_opinion keeps nothing
+class Fake:
+    def read(self, rgb, uv):
+        return {"part": "bolt_m24x70", "p": 0.95, "pose": "standing", "p_pose": 0.95, "kind": "bolt", "size": "m24"}
+pl = K.Planner.__new__(K.Planner); pl.cropnet = Fake()
+p1 = part(0.045, 0.030, uv=np.zeros((20, 2), int)); pl._second_opinion(None, [p1])
+checks.append(("sure label is kept", p1.get("cn", {}).get("size") == "m24"))
+old = K.CN_SURE; K.CN_SURE = 2.0
+p2 = part(0.045, 0.030, uv=np.zeros((20, 2), int)); pl._second_opinion(None, [p2])
+K.CN_SURE = old
+checks.append(("CN_SURE over 1 keeps nothing", "cn" not in p2))
+bad = 0
+for name, ok in checks:
+    bad += not ok
+    print(("ok   " if ok else "MISS ") + name)
+print("misses:", bad, "of", len(checks))
+sys.exit(1 if bad else 0)

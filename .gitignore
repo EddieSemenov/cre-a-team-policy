@@ -10,3 +10,8 @@ weights/
 *.pt
 *.safetensors
 *.ckpt
+
+# crop classifier data and models (kept on disk and on the Modal volume, never committed)
+tools/cropnet/data/
+tools/cropnet/out/
+*.onnx
