@@ -239,6 +239,8 @@ class Planner:
             base = dict(info, clause=clauses.index(c))
             if c.get("seat_size"):
                 base["seat_size"] = c["seat_size"]
+                if c["skill"] == "bolt_hole" and c["seat_size"] in BOLTS and not target.get("kind") and not target.get("lean"):
+                    target["size"] = c["seat_size"]     # the instruction names the hole: the bolt is of that size
                 if c.get("seat_bolt"):                  # "the hole for the biggest bolt": of the bolts on the table
                     bolts = sorted((p for p in free if _is_bolt(p) and not p.get("lean")), key=_bolt_size)
                     if len(bolts) >= (3 if c["seat_bolt"] == "mid" else 2):
@@ -396,6 +398,13 @@ class Planner:
                 return None, f"{noun}: the part taken before is not on the table"
             # which part the clause means was settled at the first pick: no size or rank test again
             return min(cands, key=lambda p: abs(math.log(max(key(p), 1e-9) / max(c["mem"][0], 1e-9)))), ""
+        if not c["size"] and kind == "bolt" and c["skill"] == "bolt_hole" and c.get("seat_size") in BOLTS and len(cands) > 1:
+            # "the bolt into the M24 hole" with two bolts in sight: the one that measures M24; if none does (a
+            # bolt on its head or half seen measures short), not one that plainly lies there whole as another size
+            whole = {"m16": 0.052, "m24": 0.078, "m30": 0.108}
+            fit = [p for p in cands if _size_class(p, "bolt") == c["seat_size"]] or \
+                [p for p in cands if p.get("lean") or p["length"] < whole[_size_class(p, "bolt")]]
+            cands = fit or cands
         if c["size"]:
             sizes = KIT_SIZES[kind]
             # a nut on its edge is only sized roughly: one kit size either way passes, it is toppled first
