@@ -13,10 +13,9 @@ dependencies. Load all model files from the mounted `/weights` snapshot. See the
 
 ## The path
 
-1. **Edit `policy/example.py`.** `load()` reads your model from `/weights`
-   (your Hugging Face snapshot, mounted read-only); `act(obs)` returns one
-   action per control step. `manifest.json` names the class:
-   `"entry_point": "policy.example:ExamplePolicy"`.
+1. **The policy is `policy/picker_policy.py`.** `load()` builds the planner (no weights are read:
+   the policy is scripted); `act(obs)` returns a chunk of actions. `manifest.json` names the class:
+   `"entry_point": "policy.picker_policy:PickerPolicy"`.
 2. **Upload your weights** to your own public, ungated Hugging Face model repo (safetensors
    recommended; no archives). Gated repos cannot be submitted. Upload pretrained weights even when unchanged.
    Everything `load()` reads goes in that one repo; the
@@ -42,7 +41,7 @@ Never commit weights; `.gitignore` already excludes common checkpoint files.
 
 | Path | What it is |
 |---|---|
-| `policy/example.py` | The policy you edit: a tiny linear model loaded from `/weights/model.safetensors` |
+| `policy/picker_policy.py` | The policy: the act loop round the scripted planner in `policy/picker.py` (`parse.py` reads the instruction, `perception.py` and `goalview.py` the pictures) |
 | `manifest.json` | `contract`, `schema_version` and `entry_point`. The model link you submit in the dashboard selects the model |
 | `scripts/selftest.py` | Checks the manifest, your entry point and the HTTP contract; never downloads a model |
 | `scripts/make_example_weights.py` | Writes the example checkpoint |
