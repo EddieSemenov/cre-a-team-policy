@@ -1632,24 +1632,41 @@ def _plan_lean_stand(self, part, parts, Rf, tray, info):
         cam = pp + Rp @ CAM_IN_TOOL
         if cam[2] < 0.07 or (_over_block(cam, fxy_now, Rf, 0.04) and cam[2] - 0.05 < BLOCK_TOP + 0.01):
             continue                                                 # the wrist camera would meet the tray or the block
-        wps = [
+        pick = [
             (tcp + 0.10 * up, Rg, OPEN, MAX_D, 0),
             (tcp + 0.04 * up, Rg, OPEN, MAX_D, 0),
             (tcp, Rg, OPEN, SLOW_D, 2),
             (tcp, Rg, CLOSED, SLOW_D, 16),
             (tcp + 0.06 * up, Rg, CLOSED, SLOW_D, 0),
             (np.r_[tcp[:2] + 0.05 * n3[:2], 0.30], Rg, CLOSED, SLOW_D * 1.5, 0),
-            (pp + 0.16 * up, Rp, CLOSED, SLOW_D * 1.5, 4),
-            (pp + 0.04 * up, Rp, CLOSED, SLOW_D, 4),
-            (pp, Rp, CLOSED, SLOW_D * 0.6, 8),
-            (pp, Rp, release, SLOW_D * 0.5, 16),
-            (pp + 0.10 * up, Rp, release, SLOW_D, 0),
-            (np.r_[pp[:2], 0.32], Rp, OPEN, MAX_D, 0),
-            (look_p, look_R, OPEN, MAX_D, 0),
         ]
-        plan, out = self._execute(wps, dict(info))
-        if plan is not None:
-            return plan, out
+        # From the pick to the set-down the fingers end up the other way round (half a turn about the tool)
+        # and the tool leans by the bolt's lean. Done as one blend that turn can pass through an upturned
+        # tool and swing the bolt over the top. So: two quarter turns about the vertical with the tool
+        # straight down, on the way to the tray, then the lean, in place above the tray.
+        Rmid = np.stack([np.cross(Rp[:, 1], av), Rp[:, 1], av], 1)
+        hover = pp + 0.16 * up
+        mid_p = 0.5 * (pick[-1][0] + hover)
+        for sgn in (1.0, -1.0):
+            c9, s9 = 0.0, sgn
+            Rq = np.array([[c9, -s9, 0.0], [s9, c9, 0.0], [0.0, 0.0, 1.0]]) @ Rg       # a quarter turn on
+            path = [(Rg, Rq), (Rq, Rmid), (Rmid, Rp)]
+            if any(_slerp_R(A, B, t)[2, 2] > -0.5 for A, B in path for t in (0.25, 0.5, 0.75)):
+                continue                                                 # the tool would leave "pointing down"
+            wps = pick + [
+                (np.r_[mid_p[:2], 0.30], Rq, CLOSED, SLOW_D * 1.5, 0),
+                (np.r_[hover[:2], max(hover[2], 0.30)], Rmid, CLOSED, SLOW_D * 1.5, 0),
+                (hover, Rp, CLOSED, SLOW_D * 1.5, 4),
+                (pp + 0.04 * up, Rp, CLOSED, SLOW_D, 4),
+                (pp, Rp, CLOSED, SLOW_D * 0.6, 8),
+                (pp, Rp, release, SLOW_D * 0.5, 16),
+                (pp + 0.10 * up, Rp, release, SLOW_D, 0),
+                (np.r_[pp[:2], 0.32], Rp, OPEN, MAX_D, 0),
+                (look_p, look_R, OPEN, MAX_D, 0),
+            ]
+            plan, out = self._execute(wps, dict(info))
+            if plan is not None:
+                return plan, out
     return None, info
 
 
