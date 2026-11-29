@@ -377,7 +377,8 @@ class Planner:
                                     "size": target.get("size") if target.get("kind") else None,
                                     "count": len(self._cands(c, ctx, wide=True)),
                                     "others": [np.array(p["xy"], float) for p in parts if p is not target],
-                                    "xy": np.array(target["xy"], float), "mode": out["mode"]}
+                                    "xy": np.array(target["xy"], float), "mode": out["mode"],
+                                    "sz": _size_class(target, "bolt") if _is_bolt(target) else None}
                 return plan, out
             skips.append(out.get("skip") or ("unsafe" if out.get("unsafe") else ("ik_fail" if "ik_fail" in out else "?")))
             last = out
@@ -484,6 +485,7 @@ class Planner:
             c["placed"] = True
             return
         left = len(self._cands(c, ctx, wide=True))
+        c["took"] = pend.get("sz")                     # the size of the bolt this clause took (see _choose_words)
         if not c["all"]:
             c["mem"] = (pend["key"], pend["size"])
             c["others"] = pend.get("others", [])
@@ -555,6 +557,18 @@ class Planner:
             order = [p for p in order if p.get("kind") or p.get("lean") or key(p) > SPECK] or order
         if c["rank"] is None:
             return order[-1], ""                      # the only one of its kind, or the largest
+        # Bolts come in three sizes. Rank clauses that go together and include a middle one ("the two smaller
+        # bolts", "the two larger") name sizes: smallest M16, middle M24, largest M30. Each clause takes a bolt
+        # of a size the group still wants, whatever an earlier clause happened to take first (the M24, when the
+        # M16 leant out of sight): never the size the group leaves out.
+        group = [d for d in clauses if d["kind"] == "bolt" and d["skill"] == "bolt_hole" and d["rank"] and not d["all"]]
+        if kind == "bolt" and c["skill"] == "bolt_hole" and any(d["rank"] == "mid" for d in group):
+            named = {"min": "m16", "mid": "m24", "max": "m30"}
+            wanted = {named[d["rank"]] for d in group} - {d.get("took") for d in group if d["placed"]}
+            fit = [p for p in order if _size_class(p, "bolt") in wanted]
+            if fit:
+                own = [p for p in fit if _size_class(p, "bolt") == named[c["rank"]]]
+                return (own or fit)[0], ""
         # rank among the parts of this kind that were on the table at the start
         implied = 3 if c["rank"] == "mid" else 2
         n = max(implied, c["n_seen"])
