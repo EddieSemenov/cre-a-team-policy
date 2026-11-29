@@ -96,9 +96,11 @@ L += ["", f"Where the model is at least 0.9 sure and differs from the rules: hel
       f"`tools/cropnet/out/{a.run}/report.md` and `eval_ep1*.md`. The rules' nut pose reading is only meant for pocket nuts (M24 and up), "
       "which lowers their pose column. Limits: no examples of something that is not a kit part, so such a blob is named as a part; "
       "washers on edge are almost absent from the data.", "",
+      "## The four cases that matter most, held-out, rules against model",
+      "", open(os.path.join(O, a.run, "four_cases.md")).read().split("\n", 1)[1].strip(), "",
       "## Load and per-crop time",
       f"In the published image `ghcr.io/lucasucal/rc-policy:v13` (cv2 {d['cv2']}, numpy {d['numpy']}, python {d['python']}; Modal, no network, "
-      f"measured with model `a`, same network): cv2.dnn imports and loads the model; first load {d['load_ms']:.0f} ms, later {d['load_again_ms']:.0f} ms; "
+      f"this model): cv2.dnn imports and loads the model; first load {d['load_ms']:.0f} ms, later {d['load_again_ms']:.0f} ms; "
       f"one crop {d['read_ms_median']} ms ({o['read_ms_median']} ms on one thread); outputs within {d['max_diff_vs_torch']:.0e} of torch. "
       f"Farm, policy seconds per episode: at most {max(r.get('act_s', 0) for r in cand):.1f} for the candidate, "
       f"{max(r.get('act_s', 0) for r in frame):.1f} for `75382a2`, against the 90 s budget.", "",
