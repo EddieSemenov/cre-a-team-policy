@@ -1177,7 +1177,7 @@ HEAD_AF = {"m16": 0.024, "m24": 0.036, "m30": 0.046}
 TIP_BIAS = {"m16": np.array([0.0009, 0.0023]), "m24": np.array([0.0015, 0.0034]), "m30": np.array([0.0026, 0.0042])}
 
 
-def _standing_axis(arm, blobs):
+def _standing_axis(arm, blobs, sizes=("m16", "m24", "m30")):
     """(size, axis xy, how well head and tip agree) of a bolt standing on its head, from its outline: the head
     at the near end, the shank smeared away from the camera and ending in the tip face at the bolt's full
     height. For each kit size the axis is placed once from the near edge (head) and once from the far edge
@@ -1189,7 +1189,7 @@ def _standing_axis(arm, blobs):
     u = u / max(np.linalg.norm(u), 1e-9)
     v = np.array([-u[1], u[0]])
     best = None
-    for size in ("m16", "m24", "m30"):
+    for size in sizes:
         length, hh, d = BOLTS[size][:3]
         H = length + hh
         Pn = P.to_plane(cp, cR, arm.cam_fovy, uv, hh)[:, :2] - cp[:2]
@@ -1227,7 +1227,17 @@ def _plan_washer_on_bolt(self, parts, info, target):
     r = r / max(np.linalg.norm(r), 1e-9)
     grp = [p for p in others if abs((p["xy"] - main["xy"]) @ np.array([-r[1], r[0]])) < 0.02
            and -0.06 < (p["xy"] - main["xy"]) @ r < 0.11]
-    size, axis, gap = _standing_axis(arm, grp)
+    # The 60 mm washer only stays on an M24 or M30 (it falls over an M16's head): never read the bolt as M16.
+    # A standing bolt far from the camera can break into a head piece and a shank piece that do not line up
+    # with the rule above; of the ways to put the pieces together, the one whose head and tip agree best is
+    # the bolt (one farm miss: the M30 read from its shank piece alone, 28 mm off, and was knocked over).
+    close = [p for p in others if np.linalg.norm(p["xy"] - main["xy"]) < 0.13]
+    # the bright tip face, cut off from the shank, is a small round blob that reads as a washer or a nut
+    tips = [p for p in parts if p is not target and not any(p is q for q in others) and not p.get("kind")
+            and len(p.get("uv", ())) >= 12 and max(p["length"], p["width"]) < 0.045
+            and np.linalg.norm(p["xy"] - main["xy"]) < 0.13]
+    groups = [grp] + [[main, p] for p in close + tips if p is not main] + ([close] if len(close) > 2 else [])
+    size, axis, gap = min((_standing_axis(arm, g, sizes=("m24", "m30")) for g in groups), key=lambda r: r[2])
     H = BOLTS[size][0] + BOLTS[size][1]
     od = max(target["length"], target["width"])
     wsize = min(WASHERS, key=lambda t: abs(t[0] - od))[1]
