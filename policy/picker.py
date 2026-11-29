@@ -1577,6 +1577,82 @@ def _plan_stand_carry(self, bolt, parts, tray, fxy, Rf, info):
     return self._execute(wps, info)
 
 
+LEAN_CENTRE = {"m16": (0.022, 0.0315), "m24": (0.033, 0.045)}   # a leaning bolt's centre: out from the face, up (m)
+
+
+def _plan_lean_stand(self, part, parts, Rf, tray, info):
+    """An M16 or M24 leaning on the block (head on the table, tip on the face), for a place standing in the
+    tray, in one pick: the tool comes straight down with the fingers along the face and closes on the shank
+    just above the head (pad tips 6 mm over the head, the clamped point 12 mm higher, the tool at least
+    31 mm out from the face so the finger links clear it); it lifts, leans by the bolt's own lean so the
+    bolt hangs upright, and sets it on its head in the tray, head 8 mm over the floor."""
+    arm = self.arm
+    size = part.get("lean_size", "m16")
+    if size not in LEAN_CENTRE or part.get("fix") is None or part.get("lean_y") is None:
+        return None, info
+    length, head_h, d, _ = BOLTS[size]
+    fx, Rl_ = part["fix"]
+    n3, t3, up = np.r_[Rl_[:, 0], 0.0], np.r_[Rl_[:, 1], 0.0], np.array([0.0, 0.0, 1.0])
+    th = LEAN_THETA
+    c_out, c_z = LEAN_CENTRE[size]
+    centre = np.r_[fx + Rl_ @ np.array([LEAN_FACE_X + c_out, part["lean_y"]]), c_z]
+    u3 = math.cos(th) * up - math.sin(th) * n3                       # head -> tip
+    half = 0.5 * (length + head_h)
+    under_z = c_z - (half - head_h) * math.cos(th)                   # centre of the head's bearing face
+    tip_z = under_z + 0.006                                          # pad tips
+    z_mid = tip_z + 0.012                                            # the point of the axis between the pads
+    s_c = (z_mid - c_z) / math.cos(th)
+    axis_pt = centre + s_c * u3
+    s_grip = half + s_c                                              # from the head's outer face to that point
+    depth = 0.138 - (0.024 / 0.067) * (d / 2)
+    s_out = float(Rl_[:, 0] @ (axis_pt[:2] - fx)) - LEAN_FACE_X
+    tcp = np.r_[axis_pt[:2] + (max(s_out + 0.004, LEAN_GRIP_OUT) - s_out) * n3[:2], tip_z + depth]
+    release = float(np.clip((d + 0.020 + 0.018) / 0.153, 0.3, 0.6))
+    look_p, look_R = arm.tip(LOOK_Q)
+    cur = math.atan2(look_R[1, 1], look_R[0, 1])
+    ysign = 1.0 if abs(_wrap(math.atan2(t3[1], t3[0]) - cur)) <= math.pi / 2 else -1.0
+    av = -up
+    fxy_now = np.asarray(info["fixture"][0], float) if info.get("fixture") is not None else fx
+    info.update(mode="bolt_standing_tray", bolt=(axis_pt[:2].round(3).tolist(), 0.0), size=size,
+                tray=tray.round(3).tolist(), lean_stand=True)
+    # Over the tray the tool leans towards the block, wrist outside the fixture: the fingers then open along
+    # the tray's long side and the couplers stay off its rim and off the block wall (leaning along the tray,
+    # a coupler pressed on the wall with 143 N). Of the two ways round of the fingers, the one that puts the
+    # wrist camera on the upper side of the leaning tool.
+    hd = np.r_[Rf[:, 0], 0.0]
+    for ys in (ysign, -ysign):
+        y = ys * t3
+        Rg = np.stack([np.cross(y, av), y, av], 1)
+        bt = Rg.T @ u3                                               # the bolt in the hand (no part along y)
+        o = Rg.T @ (axis_pt - tcp)                                   # the clamped point in the hand
+        zp = bt[2] * up + math.sqrt(max(1.0 - bt[2] ** 2, 0.0)) * hd
+        xp = (up - bt[2] * zp) / bt[0]
+        Rp = np.stack([xp, np.cross(zp, xp), zp], 1)
+        pp = np.r_[tray, 0.004 + 0.008 + s_grip] - Rp @ o
+        cam = pp + Rp @ CAM_IN_TOOL
+        if cam[2] < 0.07 or (_over_block(cam, fxy_now, Rf, 0.04) and cam[2] - 0.05 < BLOCK_TOP + 0.01):
+            continue                                                 # the wrist camera would meet the tray or the block
+        wps = [
+            (tcp + 0.10 * up, Rg, OPEN, MAX_D, 0),
+            (tcp + 0.04 * up, Rg, OPEN, MAX_D, 0),
+            (tcp, Rg, OPEN, SLOW_D, 2),
+            (tcp, Rg, CLOSED, SLOW_D, 16),
+            (tcp + 0.06 * up, Rg, CLOSED, SLOW_D, 0),
+            (np.r_[tcp[:2] + 0.05 * n3[:2], 0.30], Rg, CLOSED, SLOW_D * 1.5, 0),
+            (pp + 0.16 * up, Rp, CLOSED, SLOW_D * 1.5, 4),
+            (pp + 0.04 * up, Rp, CLOSED, SLOW_D, 4),
+            (pp, Rp, CLOSED, SLOW_D * 0.6, 8),
+            (pp, Rp, release, SLOW_D * 0.5, 16),
+            (pp + 0.10 * up, Rp, release, SLOW_D, 0),
+            (np.r_[pp[:2], 0.32], Rp, OPEN, MAX_D, 0),
+            (look_p, look_R, OPEN, MAX_D, 0),
+        ]
+        plan, out = self._execute(wps, dict(info))
+        if plan is not None:
+            return plan, out
+    return None, info
+
+
 def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None):
     """Pick a lying bolt near its tip, turn it head-down and stand it on its head in the tray."""
     arm = self.arm
@@ -1588,6 +1664,11 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None
         info["skip"] = "no bolt"
         return None, info
     if (lb := _select(bolts, "bolt", low, tray)).get("lean"):
+        if getattr(self, "lean_tries", 0) == 0:      # first try: taken where it leans and straightened in the hand
+            plan, out = _plan_lean_stand(self, lb, parts, Rf, tray, dict(info))
+            if plan is not None:
+                self.lean_tries = 1
+                return plan, out
         return self._plan_unlean(lb, parts, info)
     self.stand_tries = getattr(self, "stand_tries", 0) + 1
     if self.stand_tries > 4 or getattr(self, "stand_dead", False):
