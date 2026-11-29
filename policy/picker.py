@@ -308,6 +308,9 @@ class Planner:
             base["last"] = bool(not c["all"] and not c.get("n_parts") and all(x["placed"] or x is c for x in todo))
             if c.get("seat_size"):
                 base["seat_size"] = c["seat_size"]
+            if c["kind"] == "bolt" and ("washer" in (c.get("ref") or []) or any(
+                    d is not c and d["kind"] == "washer" and d["seat"] == "hole" for d in clauses)):
+                base["through_washer"] = True
                 if c.get("seat_bolt"):                  # "the hole for the biggest bolt": of the bolts on the table
                     bolts = sorted((p for p in free if _is_bolt(p) and not p.get("lean")), key=_bolt_size)
                     if len(bolts) >= (3 if c["seat_bolt"] == "mid" else 2):
@@ -1174,7 +1177,13 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     u = (tip - head) / max(np.linalg.norm(tip - head), 1e-6)       # head -> tip, on the table
     s_grip = head_h + 0.0135 + 0.004                                 # just below the head, clear of it
     grip = head + u * s_grip
-    sxy, sR = (fxy, Rf) if bolt.get("head_true") is not None else self._seat(fxy, Rf)
+    # The fitted seat frame is used for the M16 only: on the farm it raised the M16's quality in its hole
+    # (0.59 -> 0.77) and lowered the M24's (0.77 -> 0.60) and the M30's (0.59 -> 0.33), whose insertion was
+    # tuned on the old frame and is set by how the bolt drops, not by where the hole is taken to be.
+    # A bolt that goes through a washer uses the frame the washer was laid in, whatever its size: the two
+    # must meet on one axis.
+    old_frame = bolt.get("head_true") is not None or (size != "m16" and not info.get("through_washer"))
+    sxy, sR = (fxy, Rf) if old_frame else self._seat(fxy, Rf)
     bore = sxy + sR @ bore_local
     info.update(mode="bolt_hole", bolt=(grip.round(3).tolist(), round(L, 3)), size=size, bore=bore.round(3).tolist())
     # lying grasp: approach down, finger-open axis across the bolt, TCP x along the bolt
