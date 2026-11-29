@@ -75,6 +75,16 @@ T = [
  ("Place the washer on the M16 hole and insert the bolt through it.", [G("washer", "hole", seat_size="m16"), G("bolt", "hole")]),
  ("Put the washer over the largest hole.", [G("washer", "hole", seat_size="m30")]),
  ("Put the washer over the hole that matches the M30 bolt, then insert the bolt through it.", [G("washer", "hole", seat_size="m30"), G("bolt", "hole")]),
+ # the independent check of 135e05a (29 Nov): sentences it still missed
+ ("Of the two bolts, stand the longest on its head in the tray.", [G("bolt", "tray", rank="max", standing=True)]),
+ ("Put the bolt that is not the longer one in its hole.", [G("bolt", "hole", rank="min")]),
+ ("The bolt that is not the longer one goes in the tray.", [G("bolt", "tray", rank="min")]),
+ ("Insert the bolt that isn't the larger one into its hole.", [G("bolt", "hole", rank="min")]),
+ ("Fill each hole with the bolt that fits it.", [G("bolt", "hole", all=True)]),
+ ("Fill all three hex pockets with their matching nuts.", [G("nut", "pocket", all=True)]),
+ ("Tray: the longer bolt and the washer. Fixture: the shorter bolt in its hole, the nut in its pocket.",
+  [G("bolt", "tray", rank="max"), G("washer", "tray"), G("bolt", "hole", rank="min"), G("nut", "pocket")]),
+ ("Insert the bolt into its hole through the washer.", [G("washer", "hole"), G("bolt", "hole")]),
  # others that must keep working
  ("Put the nut in its pocket after the bolt is in its hole.", [G("bolt", "hole"), G("nut", "pocket")]),
  ("Stand the bolt on its head in the tray.", [G("bolt", "tray", standing=True)]),

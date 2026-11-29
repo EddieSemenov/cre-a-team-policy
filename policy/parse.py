@@ -113,6 +113,17 @@ _PARTITIVE = re.compile(r"\b(?:of|from|among|between)\s+(?:the\s+)?(?:two|three|
 # "with the washer underneath its head": the washer goes over the hole first
 _WASHER_UNDER = re.compile(r"\b(?:the|a)\s+washer\s+(?:underneath|under|beneath|below)\s+(?:its|the|the bolt's)\s+head\b|"
                            r"\b(?:the|a)\s+washer\s+(?:underneath|under|beneath|below)\s+(?:it|the bolt)\b")
+# "the bolt that is not the longer one" = the shorter bolt: one part, the opposite rank
+_NOT_RANK = re.compile(r"\b(bolt|nut|washer)\s+(?:that|which)\s+(?:is not|isn't|isnt|is n't)\s+(?:the\s+)?([a-z]+)(?:\s+(?:one|bolt|nut|washer))?\b")
+
+
+def _not_rank(m):
+    r = RANK_OF.get(m.group(2))
+    if r not in ("min", "max"):
+        return m.group(0)
+    return ("larger " if r == "min" else "smaller ") + m.group(1)
+
+
 GENERIC = {"part", "parts", "piece", "pieces", "item", "items", "fastener", "fasteners", "object", "objects"}
 COUNT = {"two": 2, "both": 2, "2": 2, "pair": 2, "three": 3, "3": 3, "four": 4, "4": 4}
 HOLE_RANK = {"min": "m16", "mid": "m24", "max": "m30"}
@@ -126,6 +137,7 @@ def _colon(m):
 
 
 def _tokens(low):
+    low = _NOT_RANK.sub(_not_rank, low)
     low = _SEAT_COLON.sub(_colon, low)
     low = _SEAT_FOR.sub(lambda m: m.group(2) + " in the " + m.group(1), low)
     low = _PARTITIVE.sub(lambda m: f" qof{m.group(1)} ", low)
@@ -216,6 +228,9 @@ def parse_instruction(text):
                     break
             is_ref = t.endswith("'s") or (j >= 0 and toks[j] in REF_PREPS)
             if is_ref:
+                if kind == "washer" and j >= 0 and toks[j] == "through" and not pending and clauses \
+                        and clauses[-1]["kind"] == "bolt" and clauses[-1]["seat"] == "hole":
+                    clauses[-1]["ref"] = clauses[-1]["ref"] + ["washer"]
                 refs.append(kind)
                 if kind == "bolt":
                     ref_size = _quals(toks[max(boundary, i - 4):i], kind)["size"] or ref_size
@@ -279,7 +294,8 @@ def parse_instruction(text):
                     seat_size = "m" + _SIZE.match(w).group(1)
                 elif w in RANK_OF and seat == "hole":
                     seat_size = HOLE_RANK[RANK_OF[w]]
-            if j >= 0 and toks[j] in ("each", "every", "all", "both"):
+            if any(w in ("each", "every", "all", "both") for w in toks[max(0, i - 4):i]) \
+                    or (t.endswith("s") and any(w in COUNT for w in toks[max(0, i - 3):i])):
                 each_seat = True
             if pending:
                 idx = []
@@ -325,7 +341,7 @@ def parse_instruction(text):
                 m["seat"], m["standing"], m["fallback"] = "tray", m["kind"] == "bolt", True
                 clauses.append(m)
     elif pending_seat is not None and not clauses:
-        clauses.append({"kind": None, "seat": pending_seat[0], "rank": None, "size": None, "near": None, "all": False,
+        clauses.append({"kind": None, "seat": pending_seat[0], "rank": None, "size": None, "near": None, "all": bool(pending_seat[2]),
                         "other": False, "standing": False, "over": False, "ref": list(refs), "_at": pending_seat[1]})
         seat_spans.append(([0], pending_seat[1]))
     # standing: the words between the previous seat and a little past this one
