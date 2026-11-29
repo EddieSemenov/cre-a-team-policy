@@ -417,18 +417,24 @@ def parse_instruction(text):
         return _last_resort(text)
 
 
-_HOLE_AFTER = re.compile(r"\b(?:hole|bore) (?:marked|labell?ed|sized?|for|of size)(?: an?| the)? ?m ?(\d\d)\b")
+_HOLE_SIZE = re.compile(r"\bm ?(\d\d)(?:[- ]siz(?:e|ed))? (?:hole|bore)s?\b|\b(\d\d) ?mm (?:hole|bore)s?\b|"
+                        r"\b(?:hole|bore)s? (?:marked|labell?ed|sized?|for|of size)(?: an?| the)? ?m ?(\d\d)\b")
+_SIZE_WORD = re.compile(r"\bm ?\d\d\b|\b\d\d ?mm\b")
 
 
 def _hole_named_after(text, clauses):
-    """"the hole marked M24", "the hole for M24": the size follows the seat word. Taken when the sentence
-    has one bolt going to a hole and names one such size."""
-    sizes = {"m" + d for d in _HOLE_AFTER.findall(normalise(text))}
+    """"into the M24 hole", "the hole marked M24": for one bolt going to one hole, the hole's size also says
+    which bolt is meant and what size it is. Only when the sentence has exactly one bolt-to-hole clause, no
+    other clause for a hole, and names exactly one size in all ("the M16 and M24 holes" names two: run #284
+    carried a version that gave both bolts the last size)."""
+    low = normalise(text)
     for c in clauses:                                  # only a bolt can be left standing: "leave it upright in the tray"
         if c.get("standing") and c["seat"] == "tray" and c["kind"] is None:
             c["kind"] = "bolt"
+    sizes = {"m" + next(g for g in t if g) for t in _HOLE_SIZE.findall(low)}
     holes = [c for c in clauses if c["seat"] == "hole"]
-    if len(sizes) == 1 and len(holes) == 1 and holes[0]["kind"] == "bolt" and not holes[0].get("seat_size"):
+    if len(sizes) == 1 and len(_SIZE_WORD.findall(low)) == 1 and len(holes) == 1 and holes[0]["kind"] == "bolt" \
+            and not holes[0].get("seat_size") and not holes[0]["size"]:
         holes[0]["seat_size"] = next(iter(sizes))
     return clauses
 
@@ -608,8 +614,8 @@ def _parse(text):
                 idx = []
                 for m in pending:
                     m["seat"], m["over"] = seat, bool(over)
-                    if m["kind"] in ("washer", "bolt") and seat == "hole" and seat_size:
-                        m["seat_size"] = seat_size      # (a bolt: "into the M24 hole" also says which bolt it is)
+                    if m["kind"] == "washer" and seat == "hole" and seat_size:
+                        m["seat_size"] = seat_size
                     if seat == "pocket" and m["kind"] == "bolt" and len(pending) > 1:
                         m["seat"] = "hole"              # "the bolt and the nut in their pockets": each to its own kind of seat
                     m["ref"] = list(refs)
