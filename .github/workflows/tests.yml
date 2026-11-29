@@ -20,3 +20,5 @@ jobs:
         run: python tests/test_parse_elliptical.py
       - name: Sentences settled against another parser (exclusions, lists, order, seat-first, never raises)
         run: python tests/test_parse_oracle.py
+      - name: Parser, the two washer goals
+        run: python tests/test_parse_washer_goals.py
