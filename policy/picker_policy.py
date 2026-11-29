@@ -46,12 +46,23 @@ class PickerPolicy(Policy):
             self.episode, self.plan, self.plan_start, self.attempts = ep, None, None, 0
             self.checks, self.pending = [], None
             self.planner.reset()
+            try:    # the right tripod camera at the start, and its picture of the finished scene
+                right, goal = (obs.get("images") or {}).get("right"), (obs.get("goal") or {}).get("right")
+                self.planner.start_right = _rgb(right) if right and step == 0 else None
+                self.planner.goal_right = _rgb(goal) if goal else None
+            except Exception:
+                self.planner.start_right = self.planner.goal_right = None
         if self.attempts >= MAX_ATTEMPTS:
             return {"type": "action_chunk", "actions": [HOLD] * 16}
         if step < self.look_steps:
             return {"type": "action_chunk", "actions": self.look[step:min(step + 16, self.look_steps)]}
         if self.plan is None:
             t = time.time()
+            try:
+                right = (obs.get("images") or {}).get("right")
+                self.planner.right_rgb = _rgb(right) if right else None
+            except Exception:
+                self.planner.right_rgb = None
             try:
                 plan, info = self.planner.plan(_rgb(obs["images"]["wrist"]), obs.get("instruction", ""))
             except Exception as exc:  # never crash the repetition
