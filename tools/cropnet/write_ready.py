@@ -42,7 +42,9 @@ L = [f"{a.verdict}, {time.strftime('%H:%M')} (29 Nov). {a.headline}".strip(), ""
      "# Crop classifier as a second opinion (session `wt/cropnet`, branch `fix/cropnet`)", ""]
 if a.notes:
     L += [open(a.notes).read().rstrip(), ""]
-L += [f"## Branch and commit", f"`fix/cropnet` at `{full}` (on `75382a2`, queue line 1). Not pushed, not merged.",
+head = subprocess.run(["git", "-C", os.path.dirname(os.path.dirname(HERE)), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+L += [f"## Branch and commit", f"`fix/cropnet`, head `{head}` (on `75382a2`, queue line 1). The farm arms ran the policy files of "
+      f"`{full}`; anything after it on the branch touches `tools/cropnet/` only. Not pushed, not merged.",
       f"Model file: `wt/cropnet/tools/cropnet/out/{a.run}/cropnet.onnx` ({tr['onnx_bytes'] // 1024} KB; also `rc-cropnet:/models/{a.run}/` on Modal). "
       "The policy reads `/weights/cropnet/cropnet.onnx` (`RC_WEIGHTS_DIR`): the file has to be uploaded to the Hugging Face weights "
       "repo under `cropnet/`. That upload is Eddie's step and is not done; without the file the policy runs on the rules alone.", "",
@@ -61,7 +63,7 @@ L += [f"## Branch and commit", f"`fix/cropnet` at `{full}` (on `75382a2`, queue 
       "- **nut or washer, and its size**, among outlines the rules already call no bolt: `_guess_kind`, `_is_kind`, `_surely`, "
       "`_size_class`, `_task_washer`, `_is_dim_nut`;",
       "- **pose**, only when the pose probability is also at least `CN_SURE_POSE` = " + ("0.90" if "CN_SURE_POSE" not in a.sets else "2.0, that is never (this arm ran with the pose label off)") + ": bolt standing or lying "
-      "(`_stand_size`, `_reads_standing`, the lying test in `_plan_bolt_hole` and `_plan_bolt_standing_tray`), nut flat or on edge "
+      "(`_stand_size`, `_reads_standing`, the lying test in `_plan_bolt_hole`; in `_plan_bolt_standing_tray` only its standing reading counts and a short outline still gets the upright try first), nut flat or on edge "
       "(`_is_flat_nut`, `_is_edge_nut`). A \"leaning\" answer changes nothing.",
       "",
       "Untouched: the oracle's labels, the leaning-bolt marks (`_mark_big_leaner`, `find_leaners`), `_same_part`, the tray skill's own "
@@ -97,7 +99,7 @@ L += ["", f"Where the model is at least 0.9 sure and differs from the rules: hel
       "which lowers their pose column. Limits: no examples of something that is not a kit part, so such a blob is named as a part; "
       "washers on edge are almost absent from the data.", "",
       "## The four cases that matter most, held-out, rules against model",
-      "", open(os.path.join(O, a.run, "four_cases.md")).read().split("\n", 1)[1].strip(), "",
+      "", open(os.path.join(O, a.run, "four_cases.md")).read().split("\n", 1)[1].strip().replace("## held-out", "### held-out"), "",
       "## Load and per-crop time",
       f"In the published image `ghcr.io/lucasucal/rc-policy:v13` (cv2 {d['cv2']}, numpy {d['numpy']}, python {d['python']}; Modal, no network, "
       f"this model): cv2.dnn imports and loads the model; first load {d['load_ms']:.0f} ms, later {d['load_again_ms']:.0f} ms; "
