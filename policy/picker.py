@@ -304,6 +304,8 @@ class Planner:
                 last = dict(info, skip=why)
                 continue
             base = dict(info, clause=clauses.index(c))
+            # nothing is placed after this part: what is done to it cannot disturb a later step
+            base["last"] = bool(not c["all"] and not c.get("n_parts") and all(x["placed"] or x is c for x in todo))
             if c.get("seat_size"):
                 base["seat_size"] = c["seat_size"]
                 if c.get("seat_bolt"):                  # "the hole for the biggest bolt": of the bolts on the table
@@ -993,6 +995,20 @@ PAD_TIPS = ((0.0019, 0.1381), (0.0108, 0.1379), (0.0172, 0.1376), (0.0249, 0.137
             (0.0490, 0.1348), (0.0575, 0.1336), (0.0726, 0.1309), (0.1013, 0.1238), (0.1273, 0.1144))
 
 
+# A part closed on sits between the pads, and that point is not the TCP: 0.7 mm along the finger axis (the same
+# in every grasp, sd 0.01 mm) and about 0.4 mm back along the other (48 nuts and washers with truth: a part is
+# (-0.4, +0.7) mm from the TCP in the tool's x, y, and lands (-0.5, +0.6) mm off its seat). The placement aims
+# that point at the seat, not the TCP. Only for the last part of a task: on every part it cost 6 completions in
+# 960 two-goal episodes, all in the step after it (a bolt put in next to a nut seated 0.6 mm elsewhere).
+PAD_CENTRE = np.array([-0.0005, 0.0006])
+PAD_CENTRE_ALWAYS = False
+
+
+def _held_at(R, xy):
+    """Where the TCP goes (xy) so that a part held with tool rotation R is centred on xy."""
+    return np.asarray(xy, float) - R[:2, :2] @ PAD_CENTRE
+
+
 def _pad_tip(width):
     """Pad tips below the TCP with a part of this width between the pads."""
     g, t = zip(*PAD_TIPS)
@@ -1062,6 +1078,8 @@ def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info, target=None):
         grasp_z = _pad_tip(width) + POCKET_DEPTH[size] + NUT_GRIP_CLEAR      # the pads take the nut's upper half
         rest_z = BLOCK_TOP - POCKET_DEPTH[size] + NUT_REST + grasp_z
         stages, info["release_ref"] = _staged_open(width, settle=NUT_SETTLE)
+        if not exact and (info.get("last") or PAD_CENTRE_ALWAYS):
+            pocket = _held_at(Rp, pocket)
         wps = [
             (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
             (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
@@ -1599,6 +1617,8 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     if WASHER_STAGED:
         rest_z = BLOCK_TOP + WASHER_REST + grasp_z
         stages, info["release_ref"] = _staged_open(WASHER_OD.get(size, od), settle=WASHER_SETTLE)
+        if info.get("seat_fit_used") and (info.get("last") or PAD_CENTRE_ALWAYS):
+            bore = _held_at(Rg, bore)
         wps += [
             (np.r_[bore, rest_z + 0.012], Rg, CLOSED, SLOW_D, 0),
             (np.r_[bore, rest_z], Rg, stages, SLOW_D * 0.25, 0),
