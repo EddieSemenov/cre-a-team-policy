@@ -2206,8 +2206,12 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None
     L = bolt["length"]
     size = _bolt_size(bolt)
     length, head_h, d, _ = BOLTS[size]
+    # The crop classifier's "standing" comes in through _reads_standing. Its "lying" does not overrule the
+    # short-outline test here: a lying bolt that shows under three quarters of its length is half hidden, the
+    # grasp point read from it is off, and the upright try that the short outline triggers is what brings
+    # it into full view (farm, s2_b16_lying_d24: four episodes lost when "lying" went straight to the tilt grasp).
     not_lying = (bolt["pose"] != "lying") if bolt.get("pose") else \
-        ((_cn_pose(bolt) != "lying") if _cn_pose(bolt) else (L < 0.75 * (length + head_h) or _reads_standing(bolt, arm)))
+        (L < 0.75 * (length + head_h) or _reads_standing(bolt, arm))
     last = getattr(self, "stand_last", None)
     if last is not None and np.linalg.norm(bolt["xy"] - last[0]) < 0.03:
         not_lying = not last[1]               # the last try left it where it was: take the other reading

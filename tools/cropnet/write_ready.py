@@ -13,6 +13,8 @@ import pair
 ap = argparse.ArgumentParser()
 ap.add_argument("--verdict", required=True); ap.add_argument("--headline", default="")
 ap.add_argument("--commit", required=True); ap.add_argument("--run", default="a"); ap.add_argument("--cand", required=True)
+ap.add_argument("--fresh", default="", help="candidate arm on fresh seeds"); ap.add_argument("--fresh-base", default="base_75382a2_s30")
+ap.add_argument("--sets", default="", help="constants the candidate arm ran with, if not the committed defaults")
 ap.add_argument("--notes", default=""); ap.add_argument("--out", default=os.path.join(FARM, "scratch", "cropnet_ready.md"))
 a = ap.parse_args()
 O = os.path.join(HERE, "out")
@@ -44,21 +46,41 @@ L += [f"## Branch and commit", f"`fix/cropnet` at `{full}` (on `75382a2`, queue 
       f"Model file: `wt/cropnet/tools/cropnet/out/{a.run}/cropnet.onnx` ({tr['onnx_bytes'] // 1024} KB; also `rc-cropnet:/models/{a.run}/` on Modal). "
       "The policy reads `/weights/cropnet/cropnet.onnx` (`RC_WEIGHTS_DIR`): the file has to be uploaded to the Hugging Face weights "
       "repo under `cropnet/`. That upload is Eddie's step and is not done; without the file the policy runs on the rules alone.", "",
-      "## What it changes in the picker",
-      "- New `policy/cropnet.py`: `CropNet` (cv2.dnn reader: a 48 px window round an outline scaled to 96 x 96, the outline's own pixels, "
-      "and where it is in the image) and `load()` (None when the file is missing or does not load).",
-      "- `policy/picker_policy.py`, `PickerPolicy.load()`: puts the model on `planner.cropnet`.",
-      "- `policy/picker.py`: `Planner._second_opinion()`, called in `plan()` after `_mark_big_leaner`, asks the model about each outline off "
-      "the fixture and keeps its label (`p[\"cn\"]`) where it is at least `CN_SURE` = 0.90 sure of the part, only on the largest outline "
-      "called that part, and only when it agrees with the rules on bolt / not bolt (`CN_BOLT_AGREE`). New `_cn()`, `_cn_pose()`. A kept "
-      "label is followed in `_is_bolt`, `_is_kind`, `_bolt_size`, `_guess_kind`, `_size_class`, `_surely`, `_is_flat_nut`, `_is_edge_nut`, "
-      "`_is_dim_nut`, `_task_washer`, `_stand_size`, `_reads_standing`, and the lying test in `_plan_bolt_hole` and "
-      "`_plan_bolt_standing_tray`. Oracle labels and a leaning mark outrank it. `_size_key`, `_same_part`, the tray skill's own pose "
-      "reading and every motion are untouched.",
-      "- New `tests/test_cropnet_fallback.py` (not in `farm/gate.sh`); offline tooling under `tools/cropnet/`.", "",
+      "## When the model overrides the rules (the restricted wiring proposed here)",
+      "At every look, `Planner._second_opinion()` runs the model on each outline that `find_parts` returns off the fixture and outside "
+      "the tray (at least 12 px; not an oracle part, not marked as a bolt leaning on the block). Its label is kept on an outline only "
+      "when **all** of these hold:",
+      "1. its probability for the part (one of the 13 kit parts) is at least `CN_SURE` = 0.90;",
+      "2. it agrees with the rules on bolt / not bolt (`CN_BOLT_AGREE`): it never makes a bolt of an outline the rules' `_is_bolt` "
+      "calls no bolt, and never the reverse;",
+      "3. the outline is the largest one it calls that part (the kit holds one of each; a standing bolt's head piece keeps the rules' reading).",
+      "",
+      "A kept label then replaces these rule readings and nothing else:",
+      "- **bolt size** (M16 / M24 / M30): `_bolt_size`, `_size_class`, and the size key used for rank words (`_size_key`: the labelled "
+      "bolt ranks by what it measures lying, in any pose);",
+      "- **nut or washer, and its size**, among outlines the rules already call no bolt: `_guess_kind`, `_is_kind`, `_surely`, "
+      "`_size_class`, `_task_washer`, `_is_dim_nut`;",
+      "- **pose**, only when the pose probability is also at least `CN_SURE_POSE` = " + ("0.90" if "CN_SURE_POSE" not in a.sets else "2.0, that is never (this arm ran with the pose label off)") + ": bolt standing or lying "
+      "(`_stand_size`, `_reads_standing`, the lying test in `_plan_bolt_hole` and `_plan_bolt_standing_tray`), nut flat or on edge "
+      "(`_is_flat_nut`, `_is_edge_nut`). A \"leaning\" answer changes nothing.",
+      "",
+      "Untouched: the oracle's labels, the leaning-bolt marks (`_mark_big_leaner`, `find_leaners`), `_same_part`, the tray skill's own "
+      "pose reading, every grasp and motion. Below 0.90, or where the model and the rules split on bolt / not bolt, the rules decide as today.",
+      "",
+      "## Fallback",
+      "`cropnet.load()` returns None when `cropnet/cropnet.onnx` is missing from the weights, cannot be parsed, or fails its one test "
+      "forward; `PickerPolicy.load()` then prints `crop classifier: none, rules only` and `planner.cropnet` is None. `_second_opinion` "
+      "asks nothing, no part gets a label, and every label function falls through to the rules: the same decisions as `75382a2`. A read "
+      "that throws on one outline skips that outline. Tested in `tests/test_cropnet_fallback.py` (20 checks; not yet in `farm/gate.sh`); "
+      "`farm/gate.sh` passes on the tree with no model file.",
+      "",
+      "## Files changed",
+      "`policy/cropnet.py` (new: `CropNet`, `load`), `policy/picker_policy.py` (`PickerPolicy.load`), `policy/picker.py` "
+      "(`Planner._second_opinion`, `_cn`, `_cn_pose`, constants `CN_SURE`, `CN_SURE_POSE`, `CN_KINDS`, `CN_BOLT_AGREE`, and the label "
+      "functions named above), `tests/test_cropnet_fallback.py`, offline tooling under `tools/cropnet/`.", "",
       "## How to switch it off",
-      "Leave `cropnet/cropnet.onnx` out of the weights (rules only: the gate passes that way and the label functions fall straight "
-      "through), or set `CN_KINDS = ()` or `CN_SURE = 2.0` in `policy/picker.py` (farm: `--sets 'CN_SURE=2.0'`).", "",
+      "Leave `cropnet/cropnet.onnx` out of the weights, or set `CN_KINDS = ()` or `CN_SURE = 2.0` in `policy/picker.py` "
+      "(farm: `--sets 'CN_SURE=2.0'`). Pose label only: `CN_SURE_POSE = 2.0`.", "",
       f"## Held-out accuracy against the rules (model `{a.run}`)",
       f"Trained on {tr['train']} crops; {tr['held_out']} held out ({tr['held_out_scenes']} whole scenes or episodes, 15%, none in both sets).", "",
       "| test set | crops | identity: rules | identity: model | size given kind: rules | model | pose: rules | pose: model |", "|---|---|---|---|---|---|---|---|"]
@@ -89,7 +111,18 @@ for t in ("bolt_to_tray", "bolt_and_nut_to_fixture"):
     diff = [f"seed {k[0]} {k[1]}: {f[3][k][0]} {f[3][k][1]} -> {c[3][k][0]} {c[3][k][1]} steps" for k in sorted(f[3]) if c[3].get(k) != f[3][k]]
     if diff:
         L.append(f"|   differs from `75382a2` | | | {'; '.join(diff)} | | |")
-L += ["", "## Paired farm result against `cca9885`, cell by cell", "", t_cca, "",
+if a.fresh:
+    fc = pair.load(os.path.join(O, "farm", a.fresh + ".jsonl")); fb = pair.load(os.path.join(O, "farm", a.fresh_base + ".jsonl"))
+    t_f, s_f = pair.compare(fc, fb, f"Candidate `{a.commit}` with model `{a.run}` against `75382a2`, fresh seeds 30-37 (never used while the wiring was being fixed)")
+    L += ["", "## Fresh-seed paired result, cell by cell (all 57 cells, seeds 30-37, both profiles)", "",
+          "The violations column counts episodes with a decoy or clutter part in a seat or the tray.", "", t_f]
+    for t in ("bolt_to_tray", "bolt_and_nut_to_fixture"):
+        x, y = [r for r in fc if r["task"] == t], [r for r in fb if r["task"] == t]
+        yk = {(r["seed"], r["profile"]): r for r in y}
+        same = sum(r["label"] == yk[(r["seed"], r["profile"])]["label"] and r["steps"] == yk[(r["seed"], r["profile"])]["steps"] for r in x)
+        L.append(f"\nPublic task `{t}`, fresh seeds: {sum(r['success'] for r in y)} -> {sum(r['success'] for r in x)} of {len(x)}, "
+                 f"score {sum(r['score'] for r in y) / len(y):.1f} -> {sum(r['score'] for r in x) / len(x):.1f}, {same} of {len(x)} identical.")
+L += ["", "## Paired farm result against `cca9885`, cell by cell (seeds 0-7)", "", t_cca, "",
       "## The classifier's effect alone: against `75382a2`, cells that changed", "", changed, "",
       f"Full table: `tools/cropnet/out/farm/`. The `cca9885` arm was run from `wt/all6` in this session's own app `rc-cropnet-farm` "
       "(60 containers, no mfarm slot, same episode code, scenes and seeds); `75382a2` is the farm's own `all11a` + `all11b`. "

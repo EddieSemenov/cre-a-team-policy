@@ -1,0 +1,1 @@
+h4b,s2_b16_leaning_d24,s2_b16_lying_d24,s2_b16_standing_d24,s2_b24_leaning_d16,s2_b24_lying_d16,s2_b24_standing_d16,c_bolt24_tray_d30,c_bolt24_hole_d16,h4w_b24_lying_d16,h4w_b24_standing_d16,t2_b16_leaning_d24,bolt_and_nut_to_fixture

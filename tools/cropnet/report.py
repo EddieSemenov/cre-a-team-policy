@@ -166,11 +166,15 @@ if __name__ == "__main__":
              f"({log['held_out_scenes']} scenes, 15% by scene). Model: {log['params']} weights, ONNX {log['onnx_bytes'] // 1024} KB. "
              f"ONNX against torch: onnxruntime max difference {log['onnxruntime_max_diff']:.2e}, cv2.dnn ({log['cv2_version']}) {log['cv2dnn_max_diff']:.2e}."]
     stats = {}
-    def rows_of(tag):
-        return {(r["scene"], r["blob"]): r for r in map(json.loads, open(os.path.join(HERE, "data", tag, "rows.jsonl")))}
+    def rows_of(tags):                           # several data tags; the merged episode shard ep1m has ep1's rows
+        out = {}
+        for tag in tags.split(","):
+            tag = {"ep1m": "ep1"}.get(tag, tag)
+            out.update({(r["scene"], r["blob"]): r for r in map(json.loads, open(os.path.join(HERE, "data", tag, "rows.jsonl")))})
+        return out
     R = rows_of(a.tag)
     rows = [R[(s, int(b))] for s, b in zip(z["held_scene"], z["held_blob"])]
-    stats["held"] = evaluate(rows, z["held_logits"], "Held-out random scenes", lines)
+    stats["held"] = evaluate(rows, z["held_logits"], "Held-out scenes (and held-out episodes, when episode crops are in the data)", lines)
     for prof in ("public", "eval"):
         idx = [i for i, r in enumerate(rows) if r["profile"] == prof]
         sub = []

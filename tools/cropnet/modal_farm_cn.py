@@ -41,7 +41,8 @@ app = modal.App("rc-cropnet-farm", image=image)
 vol = modal.Volume.from_name("rc-cropnet", create_if_missing=True)
 
 
-@app.function(cpu=1.0, memory=3072, timeout=300, retries=1, max_containers=60)
+# 60 containers for this session in all: two arms at once take RC_CN_CONTAINERS=30 each.
+@app.function(cpu=1.0, memory=3072, timeout=300, retries=1, max_containers=int(os.environ.get("RC_CN_CONTAINERS", "60")))
 def run_batch(jobs: list) -> list:
     for p in ("/root/farm", "/root/engine", "/root/pol", "/root/pol/rc_sdk"):
         if p not in sys.path:
