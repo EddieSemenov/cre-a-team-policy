@@ -254,6 +254,8 @@ class Planner:
                 plan, out = self._plan_nut_pocket(free, fxy, fyaw, Rf, base, target=target)
             elif c["skill"] == "washer_hole":
                 plan, out = self._plan_washer_hole(free, fxy, fyaw, Rf, base, target=target)
+            elif c["skill"] == "washer_on_bolt":
+                plan, out = self._plan_washer_on_bolt(free, base, target)
             else:
                 plan, out = self._plan_bolt_hole(free, fxy, fyaw, Rf, base, target=target)
             for k in COUNTERS:
@@ -321,6 +323,8 @@ class Planner:
             return out
         if c["skill"] == "standing_tray":
             return [p for p in free if _is_bolt(p) or (not p.get("kind") and p["length"] > 0.05)]
+        if c["skill"] == "washer_on_bolt":
+            return [p for p in free if _task_washer(p)]
         if c["skill"] == "nut_pocket":
             nuts = [p for p in free if _is_flat_nut(p) or _is_edge_nut(p)]
             sure = [p for p in nuts if not _is_dim_nut(p)]
@@ -342,6 +346,9 @@ class Planner:
         if pend is None or pend["held"] is False or pend["clause"] >= len(clauses):
             return
         c = clauses[pend["clause"]]
+        if c["skill"] == "washer_on_bolt":             # one shot: the washer on the bolt still looks like a washer
+            c["placed"] = True
+            return
         left = len(self._cands(c, ctx, wide=True))
         if not c["all"]:
             c["mem"] = (pend["key"], pend["size"])
@@ -735,7 +742,7 @@ COUNTERS = ("nut_tries", "hole_tries", "hole_knocks", "washer_tries", "stand_tri
 TRAY_TRIES = 4           # per tray clause, when another clause is still waiting
 STAYED = 0.020           # a part within this of where it lay at the last pick has not been moved (m)
 SPECK = 0.00015          # outline area (m2) under which an unlabelled blob is not a part (an M12 nut is 0.0003)
-PLACE_MODES = ("tray", "nut_pocket", "bolt_hole", "lean_hole", "washer_hole", "bolt_standing_tray")
+PLACE_MODES = ("tray", "nut_pocket", "bolt_hole", "lean_hole", "washer_hole", "bolt_standing_tray", "washer_on_bolt")
 KIT_SIZES = {"bolt": ("m16", "m24", "m30"), "nut": ("m12", "m16", "m20", "m24", "m30", "m36"),
              "washer": ("m12", "m16", "m20", "m33")}
 WASHER_OD = {"m12": 0.024, "m16": 0.030, "m20": 0.037, "m33": 0.060}
@@ -1118,6 +1125,109 @@ def _plan_topple(self, part, fxy, info):
     return plan, info
 
 
+# A flat part's outline is its top face: projected on that face's plane its centre is off by the same
+# (1.9, 3.3) mm for every nut and washer (1230 parts on 760 look scenes, 0.4-0.8 mm left after it).
+NUT_TOP_BIAS = np.array([0.0019, 0.0033])
+WASHER_T = {"m12": 0.0025, "m16": 0.003, "m20": 0.003, "m33": 0.005}    # washer thickness: where its top face is
+ON_BOLT_DOWN = 0.015     # how far below the bolt's tip the washer is carried before it is let go (m)
+
+
+def _task_washer(p):
+    """The M33 washer (60 mm ring): the only washer a task moves to the tray."""
+    if p.get("kind"):
+        return p["kind"] == "washer"
+    od = max(p["length"], p["width"])
+    return (not _is_bolt(p)) and 0.052 <= od <= 0.066 and p["length"] <= 1.2 * max(p["width"], 1e-3) \
+        and p.get("hexness", 0.0) < 0.0155
+
+
+
+HEAD_AF = {"m16": 0.024, "m24": 0.036, "m30": 0.046}
+# What is left of the tip-face estimate of a standing bolt's axis after the flat-part offset, by size (58 look
+# scenes with truth; 0.9-1.0 mm median left after it, 2.2 mm at worst for the M30)
+TIP_BIAS = {"m16": np.array([0.0009, 0.0023]), "m24": np.array([0.0015, 0.0034]), "m30": np.array([0.0026, 0.0042])}
+
+
+def _standing_axis(arm, blobs):
+    """(size, axis xy, how well head and tip agree) of a bolt standing on its head, from its outline: the head
+    at the near end, the shank smeared away from the camera and ending in the tip face at the bolt's full
+    height. For each kit size the axis is placed once from the near edge (head) and once from the far edge
+    (tip face on the plane of that size's height); the size for which the two agree is the bolt's."""
+    cp, cR = arm.camera(LOOK_Q)
+    uv = np.concatenate([b["uv"] for b in blobs])
+    c = P.to_plane(cp, cR, arm.cam_fovy, uv, 0.012)[:, :2].mean(0)
+    u = c - cp[:2]
+    u = u / max(np.linalg.norm(u), 1e-9)
+    v = np.array([-u[1], u[0]])
+    best = None
+    for size in ("m16", "m24", "m30"):
+        length, hh, d = BOLTS[size][:3]
+        H = length + hh
+        Pn = P.to_plane(cp, cR, arm.cam_fovy, uv, hh)[:, :2] - cp[:2]
+        Pf = P.to_plane(cp, cR, arm.cam_fovy, uv, H)[:, :2] - cp[:2]
+        near = float(np.percentile(Pn @ u, 2)) + 0.5 * HEAD_AF[size]
+        prf = Pf @ u
+        far = float(np.percentile(prf, 98)) - 0.5 * d
+        lat = float(np.median((Pf @ v)[prf > np.percentile(prf, 98) - d]))
+        xy = cp[:2] + u * far + v * lat - NUT_TOP_BIAS - TIP_BIAS[size]
+        if best is None or abs(far - near) < best[2]:
+            best = (size, xy, abs(far - near))
+    return best
+
+
+def _plan_washer_on_bolt(self, parts, info, target):
+    """Thread the washer over a bolt that stands on its head: pick it by its rim, carry it level over the
+    bolt's tip, lower it until it is round the shank and let go; it slides down onto the head. The bolt must
+    not be touched: the fingers stay 30 mm either side of its axis."""
+    arm = self.arm
+    self.washer_tries = getattr(self, "washer_tries", 0) + 1
+    if self.washer_tries > 2:
+        info["skip"] = "washer: out of tries"
+        return None, info
+    cp, cR = arm.camera(LOOK_Q)
+    u = target["xy"] - cp[:2]
+    # the standing bolt: the largest thing that is not a flat ring or nut, with whatever lies in line behind it
+    others = [p for p in parts if p is not target and not p.get("kind") and len(p.get("uv", ())) >= 12
+              and not _task_washer(p) and not _is_flat_nut(p) and _guess_kind(p) != "washer"
+              and p["length"] * max(p["width"], 0.005) > SPECK]
+    if not others:
+        info["skip"] = "no standing bolt"
+        return None, info
+    main = max(others, key=lambda p: p["length"] * max(p["width"], 0.005))
+    r = main["xy"] - cp[:2]
+    r = r / max(np.linalg.norm(r), 1e-9)
+    grp = [p for p in others if abs((p["xy"] - main["xy"]) @ np.array([-r[1], r[0]])) < 0.02
+           and -0.06 < (p["xy"] - main["xy"]) @ r < 0.11]
+    size, axis, gap = _standing_axis(arm, grp)
+    H = BOLTS[size][0] + BOLTS[size][1]
+    od = max(target["length"], target["width"])
+    wsize = min(WASHERS, key=lambda t: abs(t[0] - od))[1]
+    xy = P.to_plane(cp, cR, arm.cam_fovy, target["uv"], WASHER_T.get(wsize, 0.004))[:, :2].mean(0) - NUT_TOP_BIAS
+    _, Rl = arm.tip(LOOK_Q)
+    cur = math.atan2(Rl[1, 1], Rl[0, 1])
+    ax = target["axis"]
+    Rg = _down(_near_yaw(math.atan2(ax[1], ax[0]) + math.pi / 2, cur, math.pi))
+    grasp_z = 0.130
+    z_hi, z_tip, z_rel = grasp_z + H + 0.045, grasp_z + H + 0.004, grasp_z + H - ON_BOLT_DOWN
+    look_p, look_R = arm.tip(LOOK_Q)
+    info.update(mode="washer_on_bolt", washer=(xy.round(3).tolist(), round(od, 3)), size=wsize, bolt=size,
+                axis=axis.round(4).tolist(), head_tip_gap=round(float(gap), 4))
+    wps = [
+        (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
+        (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
+        (np.r_[xy, grasp_z], Rg, OPEN, SLOW_D, 2),
+        (np.r_[xy, grasp_z], Rg, CLOSED, SLOW_D, 14),
+        (np.r_[xy, z_hi], Rg, CLOSED, SLOW_D * 1.5, 0),
+        (np.r_[axis, z_hi], Rg, CLOSED, MAX_D, 4),
+        (np.r_[axis, z_tip], Rg, CLOSED, SLOW_D, 6),
+        (np.r_[axis, z_rel], Rg, CLOSED, SLOW_D * 0.5, 4),
+        (np.r_[axis, z_rel], Rg, OPEN, SLOW_D, 16),
+        (np.r_[axis, z_hi], Rg, OPEN, SLOW_D, 0),
+        (look_p, look_R, OPEN, MAX_D, 0),
+    ]
+    return self._execute(wps, info)
+
+
 def _plan_knock(self, part, info):
     """Nudge a standing or leaning part over: close on it, lift a little, let go."""
     arm = self.arm
@@ -1368,6 +1478,7 @@ Planner._plan_bolt_standing_tray = _plan_bolt_standing_tray
 Planner._plan_bolt_hole = _plan_bolt_hole
 Planner._bolt_hole_wps = _bolt_hole_wps
 Planner._plan_knock = _plan_knock
+Planner._plan_washer_on_bolt = _plan_washer_on_bolt
 
 
 def _wrap(d):
