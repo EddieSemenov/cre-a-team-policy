@@ -463,6 +463,25 @@ class Planner:
             print(f"[picker] goal picture not read: {exc!r}", flush=True)
             self.side = None
 
+    def _tall(self, p, cp, cR):
+        """How much the goal picture of the right camera differs from its start picture 105 mm above the near
+        end of a bolt's outline, or None when that cannot be read. A bolt that leaves and stands on its head
+        (M24, M30) is there in the start picture and gone in the goal picture: 16 / 43 / 76 grey levels (10th,
+        50th, 90th percentile of 35 standing M30); a lying bolt reaches no higher than 46 mm: 0.0 / 0.0 / 0.1
+        (262 lying bolts). Only for a part the goal picture shows leaving, at the first look."""
+        try:
+            if self.side is None or p.get("leaves") is not True or len(p.get("uv", ())) < 12:
+                return None
+            P2 = P.to_plane(cp, cR, self.arm.cam_fovy, p["uv"], 0.012)[:, :2]
+            c = P2.mean(0)
+            u = c - cp[:2]
+            u = u / max(float(np.linalg.norm(u)), 1e-9)
+            base = c + u * (float(np.percentile((P2 - c) @ u, 2)) + 0.018)
+            pts = [np.r_[base + np.array([dx, dy]), 0.105] for dx in (-0.005, 0.0, 0.005) for dy in (-0.005, 0.0, 0.005)]
+            return G._region(G._diff(self.start_right, self.goal_right), self.right_cam, pts)
+        except Exception:
+            return None
+
     def _seat_check(self, c, target, clauses, ctx):
         """The seat a clause is about to fill, checked against the goal picture (self.side). Returns
         (target, "") to go on, possibly with another part, another seat or another skill set on the clause, or
@@ -671,6 +690,13 @@ class Planner:
         pose = "flat"
         if want == "bolt":
             pose = "lying" if L >= 0.108 else ("standing" if L >= 0.083 else "leaning")
+            tall = self._tall(part, cp, cR)
+            if tall is not None:                  # the side camera saw how high the bolt reaches
+                info["tall"] = round(tall, 1)
+                if tall >= TALL_MIN and L >= 0.083:
+                    pose = "standing"             # an M24 or M30 on its head, however long its smear
+                elif tall < TALL_NOT and pose == "standing":
+                    pose = "lying"                # 83-108 mm long and flat on the table: an M24 on its side
             if part.get("pose") in ("lying", "standing", "leaning"):
                 pose = part["pose"]
         if pose in ("standing", "leaning"):
@@ -1351,6 +1377,7 @@ RIGHT_FIT_MIN = 0.75     # overlap of the fitted fixture outline with the cyan s
 MOVED_MIN = 6.0          # grey levels between the right view now and its goal view at a part: it leaves the table
 STAYS_MAX = 2.0          # under this it stays where it is
 SURE_STAYS_SIZE = 0.045  # only a part at least this long is refused for staying (small ones barely show)
+TALL_MIN, TALL_NOT = 8.0, 2.0   # side-camera difference 105 mm above a bolt's foot: standing above, lying below
 SMALL_PART = 0.030       # under this size a part that leaves can read as staying: never called "stays"
 SEEN_MIN = 0.3           # share of part-coloured pixels at a part's place in the start picture to call it seen
 # What is left of the tip-face estimate of a standing bolt's axis after the flat-part offset, by size (58 look
