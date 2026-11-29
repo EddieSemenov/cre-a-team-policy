@@ -92,6 +92,7 @@ class Planner:
         self.pending = None      # the pick-and-place now running: which clause, what it took, was it held
         self.stood_at = None     # where this policy stood a bolt on its head on the table (for the tray)
         self.stand_dead = False  # the stand-up search found no safe route in this episode
+        self.stand_last = None   # where the bolt was when the upright carry was last tried
 
     def look_chunk(self):
         qs = _interp(HOME_Q, LOOK_Q, 0.01)
@@ -565,7 +566,7 @@ class Planner:
                 # just lifted the part: stop here, look at the fingers, and abort if they came up empty
                 qs += [q] * 3; grips += [CLOSED] * 3
                 check = (len(qs) - 1, q.copy(), pos.copy())
-            if grip == CLOSED and g == OPEN:
+            if grip == CLOSED and (g == OPEN or (info.get("narrow") and g > 0.25)):
                 closed_at = pos[2]
             g = grip
             qs += [q] * hold; grips += [g] * hold
@@ -1415,6 +1416,28 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     return self._execute(wps, info)
 
 
+CAM_IN_TOOL = np.array([-0.11, 0.014, -0.067])     # wrist camera centre in the tool frame (z = approach)
+
+
+def _over_block(xy, fxy, Rf, pad):
+    """Is a table point inside the fixture's footprint grown by `pad`?"""
+    loc = Rf.T @ (np.asarray(xy, float)[:2] - fxy)
+    return bool(abs(loc[0]) < FOOT_HALF[0] + pad and abs(loc[1]) < FOOT_HALF[1] + pad)
+
+
+def _pre_open(c, yv, d, fxy, Rf):
+    """Gripper opening for a straight-down approach at c with the fingers along yv: fully open, unless an
+    open finger (85 mm out) would come down on the block; then just wider than the shank. None when even
+    that does not fit. (A finger that lands on the block stops the arm short, and the jammed pads read as
+    a part in the hand.)"""
+    yv = np.asarray(yv, float)[:2]
+    if not any(_over_block(c + sg * 0.085 * yv, fxy, Rf, 0.025) for sg in (1.0, -1.0)):
+        return OPEN
+    if any(_over_block(c + sg * (d / 2 + 0.030) * yv, fxy, Rf, 0.008) for sg in (1.0, -1.0)):
+        return None
+    return float(np.clip((d + 0.030) / 0.153, 0.3, 1.0))
+
+
 def _stand_flat(self, parts, fxy, Rf, tray, info, bolt, grip, Rg, grasp_z, a, head_in_x, s_grip, d):
     """A lying bolt gripped from straight above near its tip, turned so that it hangs head-down from a
     level tool, and set on its head: in the tray when a heading over the tray's front or end walls keeps
@@ -1422,11 +1445,20 @@ def _stand_flat(self, parts, fxy, Rf, tray, info, bolt, grip, Rg, grasp_z, a, he
     on open table where the arm has room; the upright carry takes it from there at the next look."""
     arm = self.arm
     look_p, look_R = arm.tip(LOOK_Q)
-    xn = np.array([0.0, 0.0, -1.0 if head_in_x > 0 else 1.0])       # head down
+    if head_in_x < 0:
+        # the camera sits 11 cm out on the tool's -x side: with the head on that side it would end up under
+        # the level tool, in the table. Take the bolt the other way round: camera on the tip side, on top later.
+        Rg = Rg @ np.diag([-1.0, -1.0, 1.0])
+    xn = np.array([0.0, 0.0, -1.0])                                  # head down, camera on top
+    pre = _pre_open(grip, Rg[:, 1], d, fxy, Rf)
+    if pre is None:
+        return None, info
+    if pre != OPEN:
+        info = dict(info, narrow=True)
     pick = [
-        (np.r_[grip, HOVER], Rg, OPEN, MAX_D, 0),
-        (np.r_[grip, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
-        (np.r_[grip, grasp_z], Rg, OPEN, SLOW_D, 2),
+        (np.r_[grip, HOVER], Rg, pre, MAX_D, 0),
+        (np.r_[grip, grasp_z + 0.05], Rg, pre, MAX_D, 0),
+        (np.r_[grip, grasp_z], Rg, pre, SLOW_D, 2),
         (np.r_[grip, grasp_z], Rg, CLOSED, SLOW_D, 16),
         (np.r_[grip, 0.32], Rg, CLOSED, SLOW_D * 1.5, 0),
     ]
@@ -1453,10 +1485,13 @@ def _stand_flat(self, parts, fxy, Rf, tray, info, bolt, grip, Rg, grasp_z, a, he
     # or up to 90 degrees either side of that.
     others = [p for p in parts if p is not bolt and not p.get("lean")]
     room = lambda c: min([float(np.linalg.norm(p["xy"] - c)) - 0.5 * p["length"] for p in others] or [1.0])
-    home = np.array([0.60, -0.26])
-    spots = [grip, grip + 0.10 * (home - grip) / max(float(np.linalg.norm(home - grip)), 1e-9), home]
-    spots = [c for c in spots if float(np.linalg.norm(c - fxy)) > 0.24 and room(c) > 0.07
-             and 0.40 <= c[0] <= 0.80 and -0.46 <= c[1] <= 0.30][:2]
+    # where it lies if that is far enough from the block, else the nearest of a few fixed places in the
+    # middle of the arm's reach (the block can sit on any of them: the list covers both sides)
+    fixed = [np.array(c) for c in ((0.60, -0.26), (0.60, -0.36), (0.48, -0.30), (0.72, -0.30), (0.52, -0.16),
+                                   (0.68, -0.16), (0.50, 0.14), (0.66, 0.14))]
+    spots = [grip] + sorted(fixed, key=lambda c: float(np.linalg.norm(c - grip)))
+    spots = [c for c in spots if float(np.linalg.norm(c - fxy)) > 0.22 and float(np.linalg.norm(c - tray)) > 0.20
+             and room(c) > 0.07 and 0.40 <= c[0] <= 0.80 and -0.46 <= c[1] <= 0.30][:3]
     for spot in spots:
         out_dir = math.atan2(spot[1], spot[0])
         for off in (0.0, 45.0, -45.0):
@@ -1469,7 +1504,7 @@ def _stand_flat(self, parts, fxy, Rf, tray, info, bolt, grip, Rg, grasp_z, a, he
     return None, info
 
 
-def _plan_stand_carry(self, bolt, parts, tray, Rf, info):
+def _plan_stand_carry(self, bolt, parts, tray, fxy, Rf, info):
     """A bolt that stands on its head, for a place standing in the tray: gripped straight down on the shank
     just above the head, lifted, carried upright and set down on its head with the head 8 mm above the tray
     floor; the fingers open just past the shank and rise straight up."""
@@ -1485,7 +1520,13 @@ def _plan_stand_carry(self, bolt, parts, tray, Rf, info):
     rel_z = 0.004 + 0.008 + gz                       # the same grip with the head 8 mm above the tray floor
     _, Rl = arm.tip(LOOK_Q)
     cur = math.atan2(Rl[1, 1], Rl[0, 1])
-    Rg = _down(cur)
+    # fingers as they are, or a quarter turn on: whichever keeps the open fingers off the block; next to the
+    # block the gripper comes down only just wider than the shank
+    opts = [(yw, _pre_open(foot, (math.cos(yw), math.sin(yw)), d, fxy, Rf)) for yw in (cur, cur - math.pi / 2)]
+    gyaw, pre = next((o for o in opts if o[1] == OPEN), next((o for o in opts if o[1] is not None), (cur, OPEN)))
+    if pre != OPEN:
+        info["narrow"] = True
+    Rg = _down(gyaw)
     fyaw = math.atan2(Rf[1, 0], Rf[0, 0])
     Rd = _down(cur + ((fyaw - cur + math.pi / 2) % math.pi - math.pi / 2))
     release = float(np.clip((d + 0.020 + 0.018) / 0.153, 0.3, 0.6))
@@ -1493,9 +1534,9 @@ def _plan_stand_carry(self, bolt, parts, tray, Rf, info):
     info.update(mode="bolt_standing_tray", bolt=(foot.round(3).tolist(), round(bolt["length"], 3)), size=size,
                 tray=tray.round(3).tolist(), upright=True, head_tip_gap=round(float(gap), 4))
     wps = [
-        (np.r_[foot, HOVER], Rg, OPEN, MAX_D, 0),
-        (np.r_[foot, gz + 0.05], Rg, OPEN, MAX_D, 0),
-        (np.r_[foot, gz], Rg, OPEN, SLOW_D, 2),
+        (np.r_[foot, HOVER], Rg, pre, MAX_D, 0),
+        (np.r_[foot, gz + 0.05], Rg, pre, MAX_D, 0),
+        (np.r_[foot, gz], Rg, pre, SLOW_D, 2),
         (np.r_[foot, gz], Rg, CLOSED, SLOW_D, 14),
         (np.r_[foot, gz + 0.05], Rg, CLOSED, SLOW_D, 0),
         (np.r_[foot, 0.36], Rg, CLOSED, SLOW_D * 1.5, 0),
@@ -1531,14 +1572,19 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None
     size = _bolt_size(bolt)
     length, head_h, d, _ = BOLTS[size]
     not_lying = (bolt["pose"] != "lying") if bolt.get("pose") else L < 0.75 * (length + head_h)
-    if getattr(self, "stand_flip", 0) % 2 == 1:
-        not_lying = not not_lying             # the last grasp came up empty: take the other reading
     if getattr(self, "stood_at", None) is not None and np.linalg.norm(bolt["xy"] - self.stood_at) < 0.09:
         not_lying = True                      # this policy stood it there a moment ago
+    last = getattr(self, "stand_last", None)
+    if last is not None and np.linalg.norm(bolt["xy"] - last) < 0.03:
+        self.stand_flip = getattr(self, "stand_flip", 0) + 1     # the upright carry left it where it was
+    self.stand_last = None
+    if getattr(self, "stand_flip", 0) % 2 == 1:
+        not_lying = not not_lying             # the last try took nothing: take the other reading
     if not_lying:
         # a bolt that already stands on its head is carried as it stands and set down on its head in the tray
-        plan, out = _plan_stand_carry(self, bolt, parts, tray, Rf, dict(info))
+        plan, out = _plan_stand_carry(self, bolt, parts, tray, fxy, Rf, dict(info))
         if plan is not None:
+            self.stand_last = np.array(bolt["xy"], float)
             return plan, out
         info["skip"] = "bolt not lying flat"
         return self._plan_knock(bolt, info)
@@ -1577,22 +1623,25 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None
         cp_, sp_ = math.cos(pick_tilt), math.sin(pick_tilt)
         av = -cp_ * up - sp_ * u3                   # approach: down and towards the head
         ad = tipd + (0.002 + PAD_X_HALF * sp_ - d / 2) / cp_   # lowest pad corner 2 mm off the table
-        y = np.cross(up, u3)
-        if y[:2] @ Rg[:2, 1] < 0:
-            y = -y
+        y0 = np.cross(up, u3)
+        if y0[:2] @ Rg[:2, 1] < 0:
+            y0 = -y0
+        tp = np.r_[grip, d / 2] - ad * av
+        # The tilted tool trails up and back from the pads, and the wrist camera hangs 11 cm out on its -x
+        # side: under the tool for one way round of the fingers, on top for the other. Camera or gripper
+        # body on the block stops the arm short and the fingers close on air. Take the way round that is
+        # clear (the nearer wrist turn first); a pick clear neither way is left for last.
+        def blocked(yy):
+            Rc = np.stack([np.cross(yy, av), yy, av], 1)
+            pts = [(tp + Rc @ CAM_IN_TOOL, 0.05)] + [(tp - k * av, 0.06) for k in (0.0, 0.05, 0.10)]
+            return any(_over_block(q3, fxy, Rf, 0.04) and q3[2] - r < BLOCK_TOP + 0.01 for q3, r in pts) \
+                or any(_over_block(grip + sg * 0.085 * yy[:2], fxy, Rf, 0.02) for sg in (1.0, -1.0))
+        ways = [yy for yy in (y0, -y0) if not blocked(yy)]
+        if (not ways) != last_resort:
+            continue
+        y = ways[0] if ways else y0
         Rt = np.stack([np.cross(y, av), y, av], 1)
         bx, bz = float(u3 @ Rt[:, 0]), float(u3 @ Rt[:, 2])
-        tp = np.r_[grip, d / 2] - ad * av
-        # The tilted tool's body trails up and back from the pads. Over the block it is stopped short and
-        # the fingers close on air: such a pick is left for last (after the flat tool and the table).
-        body_over_block = False
-        for k in (0.06, 0.12, 0.18, 0.24):
-            b3 = tp - k * av
-            loc = Rf.T @ (b3[:2] - fxy)
-            if -0.14 < loc[0] < 0.14 and abs(loc[1]) < 0.13 and b3[2] < BLOCK_TOP + 0.09:
-                body_over_block = True
-        if body_over_block != last_resort:
-            continue
         pick = [
             (tp - 0.12 * av, Rt, OPEN, MAX_D, 0),
             (tp - 0.04 * av, Rt, OPEN, MAX_D, 0),
