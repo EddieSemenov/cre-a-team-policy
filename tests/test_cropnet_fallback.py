@@ -60,6 +60,28 @@ class FakeNut:
 pl.cropnet = FakeNut(); p4 = mk(0.046, 0.045); pl._second_opinion(None, [p4])
 checks.append(("bolt labels only by default: a nut answer is not kept", K.CN_KINDS == ("bolt",) and "cn" not in p4))
 pl.cropnet = Fake()
+# the one crossing of the split: a sure "bolt, standing" when every goal is a bolt standing in the tray
+stub = lambda: mk(0.045, 0.030)                       # the rules call this no bolt
+p5 = stub(); pl._second_opinion(None, [p5], stand_goal=True)
+checks.append(("standing-in-tray goal: a sure standing bolt is followed across the split", p5.get("cn", {}).get("size") == "m24" and K._is_bolt(p5)))
+p6 = stub(); pl._second_opinion(None, [p6], stand_goal=False)
+checks.append(("any other goal: it is not", "cn" not in p6))
+class FakeLying:
+    def read(self, rgb, uv):
+        return {"part": "bolt_m24x70", "p": 0.95, "pose": "lying", "p_pose": 0.95, "kind": "bolt", "size": "m24"}
+pl.cropnet = FakeLying(); p7 = stub(); pl._second_opinion(None, [p7], stand_goal=True)
+checks.append(("standing-in-tray goal: a lying bolt does not cross", "cn" not in p7))
+class FakeUnsurePose:
+    def read(self, rgb, uv):
+        return {"part": "bolt_m24x70", "p": 0.95, "pose": "standing", "p_pose": 0.80, "kind": "bolt", "size": "m24"}
+pl.cropnet = FakeUnsurePose(); p8 = stub(); pl._second_opinion(None, [p8], stand_goal=True)
+checks.append(("standing-in-tray goal: a pose under 0.90 does not cross", "cn" not in p8))
+pl.cropnet = Fake()
+from policy.parse import parse_instruction, clause_skill
+goal_is_stand = lambda text: (lambda cl: bool(cl) and all(clause_skill(c) == "standing_tray" for c in cl))(parse_instruction(text) or [])
+checks.append(("the crossing is on for a standing-in-tray instruction only",
+               goal_is_stand("Stand the smaller bolt upright on its head in the tray.") and not goal_is_stand("Put the bolt in the tray.")
+               and not goal_is_stand("Seat the smaller bolt in its matching hole and the nut in its matching hex pocket.")))
 old = K.CN_SURE; K.CN_SURE = 2.0
 p2 = mk(0.060, 0.016); pl._second_opinion(None, [p2])
 K.CN_SURE = old
