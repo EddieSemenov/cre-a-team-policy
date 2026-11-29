@@ -48,6 +48,31 @@ FOOT_HALF = np.array([0.125, 0.115])   # fixture footprint half-size (m)  # tray
 FLAT_BIAS = np.array([0.0038, 0.0017])   # measured bias of the blob centre of a flat part at the look pose
 
 
+# Where the seats are. The fixture pose comes from a rectangle fitted to the cyan outline on the table plane;
+# the block is 115 mm high, so its outline is pushed away from the camera by an amount that depends on where
+# the fixture stands and how it is turned: the centre is off by 5.6 mm median, 7.8 at p90 (760 looks with
+# truth). perception.fit_fixture slides the fixture's known shape over the outline instead. Only the seat
+# targets (pockets, bolt holes, a washer over a hole) use that pose: everything tuned in the rectangle's
+# frame (the tray, leaning bolts, a washer onto a standing bolt) keeps the old one.
+SEAT_FIT_MISMATCH = 0.25   # share of the outline the model leaves unexplained, above which the fit is not used
+SEAT_FIT_SHIFT = 0.015     # a fit further than this from the rectangle estimate is not used either (m)
+SEAT_BIAS = np.array([0.0002, 0.0007])   # what is left of the fit's error on 757 look scenes (median 0.9 mm before, 0.5 after)
+# A flat part's blob is its top face. Projected on that face's plane its centre is off by the same
+# 1.9, 3.3 mm for every size and place (347 nuts, 0.5 mm median left); on the fixed 12 mm plane the M36 nut
+# is 8.8 mm off.
+NUT_TOP = {"m24": 0.0215, "m30": 0.0256, "m36": 0.031}
+NUT_TOP_BIAS = np.array([0.0019, 0.0033])
+WASHER_T = {"m12": 0.0025, "m16": 0.003, "m20": 0.003, "m33": 0.005}    # washer thickness: where its top face is
+
+
+def _nut_centre(arm, nut, size):
+    """Centre of a flat pocket nut, from its outline on the plane of its top face (see NUT_TOP)."""
+    if size not in NUT_TOP or len(nut.get("uv", ())) < 12:
+        return _centre(nut)
+    cp, cR = arm.camera(LOOK_Q)
+    return P.to_plane(cp, cR, arm.cam_fovy, nut["uv"], NUT_TOP[size])[:, :2].mean(0) - NUT_TOP_BIAS
+
+
 def _centre(p):
     """Centre of a flat part on the table: the blob centre less the measured bias, or the exact position
     when whoever built the part list knows it (`xy_true`: the farm's oracle mode, never the camera)."""
@@ -191,6 +216,15 @@ class Planner:
         c, s = math.cos(fyaw), math.sin(fyaw)
         Rf = np.array([[c, -s], [s, c]])
         tray = fxy + Rf @ TRAY_OFFSET
+        self.seat_pose = None
+        try:        # the fixture's known shape fitted to its outline: the frame the seat targets are measured in
+            sxy, syaw, miss = P.fit_fixture(cyan, cp, cR, arm.cam_fovy, fxy, fyaw)
+            if miss < SEAT_FIT_MISMATCH and np.linalg.norm(sxy - fxy) < SEAT_FIT_SHIFT and abs(_wrap(syaw - fyaw)) < 0.06:
+                self.seat_pose = (np.asarray(sxy, float) - SEAT_BIAS,
+                                  np.array([[math.cos(syaw), -math.sin(syaw)], [math.sin(syaw), math.cos(syaw)]]))
+            info["seat_fit"] = (round(float(miss), 3), (np.asarray(sxy) - fxy).round(4).tolist())
+        except Exception:
+            pass
         # ignore anything already lying in the tray
         parts = [p for p in parts if not (abs((Rf.T @ (p["xy"] - tray))[0]) < 0.07 and abs((Rf.T @ (p["xy"] - tray))[1]) < 0.13)]
         on_fixture = lambda p: bool(np.all(np.abs(Rf.T @ (p["xy"] - fxy)) < FOOT_HALF + 0.012))
@@ -281,6 +315,11 @@ class Planner:
             last = dict(info, skip="all placed")        # done: hold still, never touch what is left on the table
         last["seen"], last["skips"] = seen, skips
         return None, last
+
+    def _seat(self, fxy, Rf):
+        """Origin and axes to measure seat positions from: the fitted fixture pose when this look has one."""
+        sp = getattr(self, "seat_pose", None)
+        return sp if sp is not None else (fxy, Rf)
 
     # ------------------------------------------------------------------ clauses: which part, and is it done
 
@@ -882,7 +921,9 @@ def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info, target=None):
         nut = _select(round_parts, "nut", low, fxy)
     af = _nut_af(nut)
     size = "m24" if af < 0.041 else ("m30" if af < 0.0505 else "m36")
-    pocket = fxy + Rf @ POCKETS[size][0]
+    exact = nut.get("xy_true") is not None                   # the farm's oracle: positions are true already
+    sxy, sR = (fxy, Rf) if exact else self._seat(fxy, Rf)
+    pocket = sxy + sR @ POCKETS[size][0]
     info.update(mode="nut_pocket", nut=(nut["xy"].round(3).tolist(), round(af, 3)), size=size,
                 pocket=pocket.round(3).tolist())
     _, Rl = arm.tip(LOOK_Q)
@@ -897,7 +938,7 @@ def _plan_nut_pocket(self, parts, fxy, fyaw, Rf, info, target=None):
     pyaw = _near_yaw(fyaw + math.pi / 2, gyaw, math.pi / 3)
     grasp_z = 0.134   # pads close just above the table instead of pressing into it
     release_z = BLOCK_TOP + 0.0075 + (0.0015 + PAD_C + PAD_HALF)  # nut just above the pocket mouth, finger links off the block
-    xy = _centre(nut)
+    xy = _centre(nut) if exact else _nut_centre(arm, nut, size)
     Rg, Rp = _down(gyaw), _down(pyaw)
     look_p, look_R = arm.tip(LOOK_Q)
     wps = [
@@ -980,7 +1021,8 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     u = (tip - head) / max(np.linalg.norm(tip - head), 1e-6)       # head -> tip, on the table
     s_grip = head_h + 0.0135 + 0.004                                 # just below the head, clear of it
     grip = head + u * s_grip
-    bore = fxy + Rf @ bore_local
+    sxy, sR = (fxy, Rf) if bolt.get("head_true") is not None else self._seat(fxy, Rf)
+    bore = sxy + sR @ bore_local
     info.update(mode="bolt_hole", bolt=(grip.round(3).tolist(), round(L, 3)), size=size, bore=bore.round(3).tolist())
     # lying grasp: approach down, finger-open axis across the bolt, TCP x along the bolt
     _, Rl = arm.tip(LOOK_Q)
@@ -1134,8 +1176,6 @@ def _plan_topple(self, part, fxy, info):
 
 # A flat part's outline is its top face: projected on that face's plane its centre is off by the same
 # (1.9, 3.3) mm for every nut and washer (1230 parts on 760 look scenes, 0.4-0.8 mm left after it).
-NUT_TOP_BIAS = np.array([0.0019, 0.0033])
-WASHER_T = {"m12": 0.0025, "m16": 0.003, "m20": 0.003, "m33": 0.005}    # washer thickness: where its top face is
 ON_BOLT_DOWN = 0.015     # how far below the bolt's tip the washer is carried before it is let go (m)
 
 
@@ -1374,6 +1414,14 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     hole = info.get("seat_size") if info.get("seat_size") in BOLTS else WASHER_BORE[size]   # the hole the instruction names
     bore = fxy + Rf @ BOLTS[hole][3] + WASHER_PLACE_FIX
     xy = _centre(w)
+    if getattr(self, "seat_pose", None) is not None and not w.get("kind") and len(w.get("uv", ())) >= 12:
+        # With the fitted fixture pose and the washer picked at the centre of its top face, both ends of the
+        # move are within a millimetre; WASHER_PLACE_FIX only made up for the 6 mm the old pick point was off.
+        sxy, sR = self.seat_pose
+        bore = sxy + sR @ BOLTS[hole][3]
+        cp, cR = arm.camera(LOOK_Q)
+        xy = P.to_plane(cp, cR, arm.cam_fovy, w["uv"], WASHER_T.get(size, 0.004))[:, :2].mean(0) - NUT_TOP_BIAS
+        info["seat_fit_used"] = True
     _, Rl = arm.tip(LOOK_Q)
     cur = math.atan2(Rl[1, 1], Rl[0, 1])
     ax = w["axis"]
