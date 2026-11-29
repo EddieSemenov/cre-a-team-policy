@@ -1,62 +1,43 @@
-# Reality Check policy starter
+# Reality Check pick-and-place policy
 
-Copy this folder into a new public GitHub repository; it becomes your policy
-project. Rules and limits are in [`contestants/RULES.md`](../contestants/RULES.md),
-the full submission guide in [`contestants/SUBMIT.md`](../contestants/SUBMIT.md)
-and the HTTP contract in [`docs/api.md`](../docs/api.md).
+A scripted policy for the Reality Check hackathon (London, 28-29 Nov 2026): it reads the instruction, looks
+at the table once with the wrist camera, plans one pick-and-place at a time and checks each grasp. It uses
+numpy and OpenCV only. A small crop classifier (ONNX, run on the CPU with `cv2.dnn`) gives a second opinion
+on which bolt an outline is; without the model file the policy runs on its rules alone.
 
-Judging runs your policy in the published image with no internet access. Use its installed packages
-or permissible pure-Python code included in your repository; requirements files do not install new
-dependencies. Load all model files from the mounted `/weights` snapshot. See the
-[image package list](../contestants/KNOWN-ISSUES.md#packages) and
-[submission guide](../contestants/SUBMIT.md#import-paths-working-directory-and-the-sandbox).
+Best judged run: **72.91** (run #395, commit `f50a71d`, model commit `bfc55a6`):
+bolt_to_tray 96.57, bolt_and_nut_to_fixture 75.76, hidden tasks 76.59 / 67.22 / 87.58 / 42.58.
 
-## The path
+## How to run it
 
-1. **The policy is `policy/picker_policy.py`.** `load()` builds the planner (no weights are read:
-   the policy is scripted); `act(obs)` returns a chunk of actions. `manifest.json` names the class:
-   `"entry_point": "policy.picker_policy:PickerPolicy"`.
-2. **Upload your weights** to your own public, ungated Hugging Face model repo (safetensors
-   recommended; no archives). Gated repos cannot be submitted. Upload pretrained weights even when unchanged.
-   Everything `load()` reads goes in that one repo; the
-   repo root is `/weights` and several models go in subfolders (`/weights/<subfolder>`,
-   [your model](../contestants/SUBMIT.md#your-model)). Every judged run downloads the
-   pinned commit again, so keep the repo public and the commit intact until results
-   are final. To try the
-   flow before you have a model, `python3 scripts/make_example_weights.py OUT_DIR`
-   writes a checkpoint the example loads (standard library only; no torch needed);
-   practice runs it with `--weights-dir OUT_DIR` and no `--model`.
-3. **Test locally.** `python3 scripts/selftest.py --weights DIR` (your model snapshot) must end with
-   `ALL PASS`: it runs your `load()` and `act()` on a real step-0 observation. `CONTRACT ONLY: …`
-   means they did not run here, and says why and what to do; `FAILED: …` names the first failed check.
-   Optional: run your real model on the public tasks with the practice tool
-   ([PRACTICE.md](../contestants/PRACTICE.md)).
-4. **Push and submit.** Push to public GitHub, then submit the repository URL,
-   a branch, tag or commit, and the model link in the dashboard
-   ([SUBMIT.md, Steps](../contestants/SUBMIT.md#steps)).
+1. **Get the model file.** It is in the public Hugging Face model repo `EddieSemenov/rc-picker`
+   (commit `bfc55a63b328ee928243d955adc30e2b835a818b`), at `cropnet/cropnet.onnx`:
 
-Never commit weights; `.gitignore` already excludes common checkpoint files.
+       hf download EddieSemenov/rc-picker --revision bfc55a63b328ee928243d955adc30e2b835a818b --local-dir weights
+
+2. **Self-test** (runs `load()` and `act()` on a real step-0 observation and checks the HTTP contract):
+
+       python3 scripts/selftest.py --weights weights
+
+   The last line must be `ALL PASS`. It needs numpy and opencv-python-headless.
+
+3. **Judged run.** Submit this repository's URL with a commit, and the Hugging Face model link, in the
+   dashboard. `manifest.json` names the entry point, `policy.picker_policy:PickerPolicy`. The runtime mounts
+   the model snapshot at `/weights` (or `RC_WEIGHTS_DIR`); the policy reads `/weights/cropnet/cropnet.onnx`.
+
+4. **Practice runs on the public tasks** use the contest pack's practice tool with this repository as the
+   policy and the folder from step 1 as `--weights-dir` (see the pack's `contestants/PRACTICE.md`).
 
 ## What is in here
 
 | Path | What it is |
 |---|---|
-| `policy/picker_policy.py` | The policy: the act loop round the scripted planner in `policy/picker.py` (`parse.py` reads the instruction, `perception.py` and `goalview.py` the pictures) |
-| `manifest.json` | `contract`, `schema_version` and `entry_point`. The model link you submit in the dashboard selects the model |
-| `scripts/selftest.py` | Checks the manifest, your entry point and the HTTP contract; never downloads a model |
-| `scripts/make_example_weights.py` | Writes the example checkpoint |
-| `scripts/sample_obs/` | The six step-0 current and goal JPEGs the self-test sends to your `act()` |
-| `rc_sdk/` | Serves `/healthz`, `/readyz` and `/act` around your `Policy` class. Keep it; judging uses the image's own copy |
-| `examples/` | Optional alternatives, below |
-
-## Optional
-
-- **Serve HTTP yourself.** Set `entry_point` to a program (`"serve.py"`) that
-  listens on `0.0.0.0:$RC_POLICY_PORT` and implements the contract. Copy both
-  files of `examples/server_fastapi/` or `examples/server_stdlib/` to the
-  repository root. The self-test starts both examples and checks them.
-- **LeRobot SmolVLA.** `examples/smolvla/smolvla.py` wraps `lerobot/smolvla_base`.
-  Copy it to `policy/` and set `entry_point` to
-  `policy.smolvla:ExamplePolicy`.
-
-The examples show the contract; they are not score baselines.
+| `policy/picker_policy.py` | The policy class: the act loop (look, plan, grasp check, re-plan) |
+| `policy/picker.py` | The planner and its skills: tray, bolt into hole, nut into pocket, washer over a hole or onto a bolt, bolt left standing in the tray |
+| `policy/parse.py` | Reads the instruction into ordered clauses (which part, which seat) |
+| `policy/perception.py` | Finds the fixture, the tray and the parts in the wrist image |
+| `policy/cropnet.py` | Loads and runs the crop classifier |
+| `policy/kin.py`, `policy/arm.json` | Arm kinematics |
+| `tests/` | Parser tests and the classifier fallback test |
+| `tools/cropnet/` | How the classifier was trained and checked; not loaded by the policy, and it needs packages the judged image does not have |
+| `scripts/`, `rc_sdk/`, `examples/` | From the contest's starter: self-test, the HTTP server around the policy class, example servers |
