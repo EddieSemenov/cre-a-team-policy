@@ -545,8 +545,8 @@ class Planner:
         block and let go over the tray like a bolt that was picked standing."""
         arm = self.arm
         size = part.get("lean_size", "m16")
-        if getattr(self, "lean_tries", 0) >= LEAN_TRIES:
-            return None, info                         # after two tries the pull-off takes over
+        if size == "m30" or getattr(self, "lean_tries", 0) >= LEAN_TRIES:
+            return None, info      # the M30 is too long to carry by its head (farm: lost); after two tries the pull-off
         self.lean_tries = getattr(self, "lean_tries", 0) + 1
         fxy, Rb = part["fix"]
         n, t = Rb[:, 0], Rb[:, 1]                     # out of the face, along the face
