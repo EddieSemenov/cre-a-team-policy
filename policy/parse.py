@@ -405,9 +405,22 @@ def parse_instruction(text):
     """Ordered clauses of an instruction (see the module docstring). Never raises: a sentence the clause
     logic cannot read falls back to one clause per kind named."""
     try:
-        return _parse(text)
+        return _hole_named_after(text, _parse(text))
     except Exception:
         return _last_resort(text)
+
+
+_HOLE_AFTER = re.compile(r"\b(?:hole|bore) (?:marked|labell?ed|sized?|for|of size)(?: an?| the)? ?m ?(\d\d)\b")
+
+
+def _hole_named_after(text, clauses):
+    """"the hole marked M24", "the hole for M24": the size follows the seat word. Taken when the sentence
+    has one bolt going to a hole and names one such size."""
+    sizes = {"m" + d for d in _HOLE_AFTER.findall(normalise(text))}
+    holes = [c for c in clauses if c["seat"] == "hole"]
+    if len(sizes) == 1 and len(holes) == 1 and holes[0]["kind"] == "bolt" and not holes[0].get("seat_size"):
+        holes[0]["seat_size"] = next(iter(sizes))
+    return clauses
 
 
 def _parse(text):
@@ -585,8 +598,8 @@ def _parse(text):
                 idx = []
                 for m in pending:
                     m["seat"], m["over"] = seat, bool(over)
-                    if m["kind"] == "washer" and seat == "hole" and seat_size:
-                        m["seat_size"] = seat_size
+                    if m["kind"] in ("washer", "bolt") and seat == "hole" and seat_size:
+                        m["seat_size"] = seat_size      # (a bolt: "into the M24 hole" also says which bolt it is)
                     if seat == "pocket" and m["kind"] == "bolt" and len(pending) > 1:
                         m["seat"] = "hole"              # "the bolt and the nut in their pockets": each to its own kind of seat
                     m["ref"] = list(refs)
