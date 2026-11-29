@@ -12,6 +12,8 @@ jobs:
         run: python tests/test_parse_styles.py
       - name: Hidden-style instructions (zeroing bugs, empty parses, counts, seat-first, bolt through washer)
         run: python tests/test_parse_hidden.py
+      - name: Order markers
+        run: python tests/test_parse_order.py
       - name: Stress instructions
         run: python tests/test_parse_stress.py
       - name: Parts named without a seat word

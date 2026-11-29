@@ -89,6 +89,25 @@ _NATURAL = re.compile(
     r"\b(?:on|onto|in|into|to) the (?:fixture|block|jig)\b")
 
 
+# Order markers. An ordered task counts nothing placed out of turn, so a clause marked "first" goes to the
+# front and one marked "last" to the end, wherever the sentence puts it.
+_FRONT = re.compile(r"\b(?:first|firstly|start(?:ing|s)? (?:with|by)|begin(?:ning|s)? (?:with|by)|before anything else|to start|to begin)\b")
+_BACK = re.compile(r"\b(?:last|lastly|finish(?:ing|es)? (?:with|by)|end(?:ing|s)? (?:with|by)|afterwards|at the end|finally|second)\b")
+
+
+def _order_segments(low):
+    """Sentences and "but first" clauses in the order they must be done."""
+    segs = [x.strip() for x in re.split(r"[.;]\s*|,?\s+but\s+(?=first\b)", low) if x.strip()]
+    if len(segs) < 2:
+        return low
+    def key(seg):
+        f, b = bool(_FRONT.search(seg)), bool(_BACK.search(seg))
+        return 0 if f and not b else (2 if b and not f else 1)
+    keys = [key(x) for x in segs]
+    # "qsep" keeps the sentences apart for the tokens: a marker belongs to its own sentence
+    return " qsep ".join(x for _, x in sorted(zip(keys, segs), key=lambda kx: kx[0]))
+
+
 def _reorder(low):
     """Put the part that must go first first: "before you put the bolt in its hole, place the nut in its
     pocket" and "insert the bolt after seating the nut" both mean the nut first."""
@@ -96,8 +115,9 @@ def _reorder(low):
     m = re.match(r"^\s*before\s+(.*?),\s*(.+)$", low)
     if m and re.search(kind, m.group(1)) and re.search(kind, m.group(2)):
         return m.group(2).rstrip(". ") + " then " + m.group(1)
-    m = re.match(r"^(.+?)[\s,]+after\s+(?!that\b|this\b|which\b)(.+)$", low)
-    if m and re.search(kind, m.group(1)) and re.search(kind, m.group(2)):
+    m = re.match(r"^(.+?)[\s,]+(?:only\s+)?(?:after|once|as soon as)\s+(?!that\b|this\b|which\b)(.+)$", low)
+    if m and re.search(kind, m.group(1)) and re.search(kind, m.group(2)) \
+            and not re.match(r"^\s*(?:once|after|as soon as|when)\b", low):
         return m.group(2).rstrip(". ") + " then " + m.group(1)
     return low
 
@@ -165,6 +185,7 @@ def _tokens(low):
     low = _EACH_OF.sub(lambda m: "all " + m.group(1) + "s", low)
     low = _SEAT_COLON.sub(_colon, low)
     low = _SEAT_FOR.sub(lambda m: m.group(2) + " in the " + m.group(1), low)
+    low = _order_segments(low)                          # after the rewrites that need the punctuation
     low = _PARTITIVE.sub(lambda m: f" qof{m.group(1)} ", low)
     low = _WASHER_UNDER.sub(" qwasherunder ", low)
     low = _reorder(low)
@@ -400,6 +421,11 @@ def parse_instruction(text):
             c["over"] = False
         if not any(c == d for d in out):                # "put the nut in the nut pocket": one seat, one part twice
             out.append(c)
+    marks = {"first": 0, "last": 2, "second": 2}
+    keyed = [(marks.get(toks[c["_seat_at"] + 1], 1) if c.get("_seat_at") is not None and c["_seat_at"] + 1 < len(toks) else 1)
+             for c in out]
+    if keyed != sorted(keyed):
+        out = [c for _, c in sorted(zip(keyed, range(len(out))), key=lambda kc: kc[0]) for c in [out[c]]]
     for c in out:
         c.pop("_seat_at", None)
     if not out:
