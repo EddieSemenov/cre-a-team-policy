@@ -360,12 +360,6 @@ class Planner:
         now one part fewer of its kind on the table, the clause is placed. If it came up but is still on the
         table somewhere (dropped), only that same part may be taken again: never its neighbour."""
         pend, self.pending = getattr(self, "pending", None), None
-        if pend is not None and pend["held"] is False and pend["clause"] < len(clauses) \
-                and clauses[pend["clause"]]["skill"] == "standing_tray":
-            # the fingers came up empty on a bolt meant to stand in the tray: it was read lying when it stands,
-            # or the other way round; the next try takes the other reading
-            cnt = clauses[pend["clause"]]["count"]
-            cnt["stand_flip"] = cnt.get("stand_flip", 0) + 1
         if pend is None or pend["held"] is False or pend["clause"] >= len(clauses):
             return
         c = clauses[pend["clause"]]
@@ -1455,7 +1449,7 @@ def _stand_flat(self, parts, fxy, Rf, tray, info, bolt, grip, Rg, grasp_z, a, he
         return None, info
     if pre != OPEN:
         info = dict(info, narrow=True)
-    pick = [
+    pick = ([(np.r_[grip, 0.32], Rg, pre, MAX_D, 12)] if pre != OPEN else []) + [   # narrow above the block top
         (np.r_[grip, HOVER], Rg, pre, MAX_D, 0),
         (np.r_[grip, grasp_z + 0.05], Rg, pre, MAX_D, 0),
         (np.r_[grip, grasp_z], Rg, pre, SLOW_D, 2),
@@ -1533,7 +1527,7 @@ def _plan_stand_carry(self, bolt, parts, tray, fxy, Rf, info):
     look_p, look_R = arm.tip(LOOK_Q)
     info.update(mode="bolt_standing_tray", bolt=(foot.round(3).tolist(), round(bolt["length"], 3)), size=size,
                 tray=tray.round(3).tolist(), upright=True, head_tip_gap=round(float(gap), 4))
-    wps = [
+    wps = ([(np.r_[foot, 0.32], Rg, pre, MAX_D, 12)] if pre != OPEN else []) + [    # narrow above the block top
         (np.r_[foot, HOVER], Rg, pre, MAX_D, 0),
         (np.r_[foot, gz + 0.05], Rg, pre, MAX_D, 0),
         (np.r_[foot, gz], Rg, pre, SLOW_D, 2),
@@ -1572,19 +1566,16 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None
     size = _bolt_size(bolt)
     length, head_h, d, _ = BOLTS[size]
     not_lying = (bolt["pose"] != "lying") if bolt.get("pose") else L < 0.75 * (length + head_h)
-    if getattr(self, "stood_at", None) is not None and np.linalg.norm(bolt["xy"] - self.stood_at) < 0.09:
-        not_lying = True                      # this policy stood it there a moment ago
     last = getattr(self, "stand_last", None)
-    if last is not None and np.linalg.norm(bolt["xy"] - last) < 0.03:
-        self.stand_flip = getattr(self, "stand_flip", 0) + 1     # the upright carry left it where it was
-    self.stand_last = None
-    if getattr(self, "stand_flip", 0) % 2 == 1:
-        not_lying = not not_lying             # the last try took nothing: take the other reading
+    if last is not None and np.linalg.norm(bolt["xy"] - last[0]) < 0.03:
+        not_lying = not last[1]               # the last try left it where it was: take the other reading
+    elif getattr(self, "stood_at", None) is not None and np.linalg.norm(bolt["xy"] - self.stood_at) < 0.09:
+        not_lying = True                      # this policy stood it there a moment ago
+    self.stand_last = (np.array(bolt["xy"], float), bool(not_lying))
     if not_lying:
         # a bolt that already stands on its head is carried as it stands and set down on its head in the tray
         plan, out = _plan_stand_carry(self, bolt, parts, tray, fxy, Rf, dict(info))
         if plan is not None:
-            self.stand_last = np.array(bolt["xy"], float)
             return plan, out
         info["skip"] = "bolt not lying flat"
         return self._plan_knock(bolt, info)
