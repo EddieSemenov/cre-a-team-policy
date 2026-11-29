@@ -693,8 +693,8 @@ class Planner:
             tall = self._tall(part, cp, cR)
             if tall is not None:                  # the side camera saw how high the bolt reaches
                 info["tall"] = round(tall, 1)
-                if tall >= TALL_MIN and L >= 0.083:
-                    pose = "standing"             # an M24 or M30 on its head, however long its smear
+                if tall >= TALL_MIN:
+                    pose = "standing"             # an M24 or M30 on its head, however long or short its smear
                 elif tall < TALL_NOT and pose == "standing":
                     pose = "lying"                # 83-108 mm long and flat on the table: an M24 on its side
             if part.get("pose") in ("lying", "standing", "leaning"):
