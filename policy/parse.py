@@ -60,11 +60,50 @@ _MM = {"bolt": {16: "m16", 24: "m24", 30: "m30", 50: "m16", 70: "m24", 100: "m30
        "washer": {12: "m12", 16: "m16", 20: "m20", 33: "m33"}}
 
 
+_BLOCK = r"(?:fixture|block|jig)"
+_UP_END = (r"\b(?:tip|shank|shaft|threads?|threaded (?:end|part|section))\b"
+           r"(?: (?:is|are|pointing|points|point|pointed|sticking|facing|faces|aimed))*(?: straight)? up(?:wards?)?\b")
+_LEAVE_NP = re.compile(r"\bleave ((?:the|that|this) (?:[\w'-]+ ){0,3}(?:bolt|nut|washer)s?\b)")
+
+
+def _plain_wordings(low):
+    """Wordings an independent set of 130 sentences showed the token rules misread, turned into ones they read
+    right (29 Nov, scratch/indep_sentences_h2_h4.json: 101 -> 121 of 130 agree; the rest call a bolt that
+    starts upright a standing goal, which still ends with the bolt in the tray).
+    - a size written "M 24";
+    - "the M30 one", "the larger one": the kind is the only kind the sentence names;
+    - how a bolt must end: "on end", "tip up", "threaded end pointing up", "head on the bottom" = upright;
+    - where a part starts is no seat: "next to / beside / by the block" singles it out like "nearest the
+      block"; "leaning on / against the fixture" only describes it;
+    - "leave the shorter bolt standing in the tray", "should be left upright in the tray": a place, not the
+      "leave ... alone" of an exclusion."""
+    low = re.sub(r"\bm\s+(\d\d)\b", r"m\1", low)
+    kinds = {KINDS[w] for w in re.findall(r"\b(bolts?|nuts?|washers?)\b", low)}
+    if len(kinds) == 1:
+        adj = "|".join(sorted(map(re.escape, RANK_OF), key=len, reverse=True)) + r"|m\d\d|other|remaining"
+        low = re.sub(r"\b(" + adj + r") one\b", r"\1 " + next(iter(kinds)), low)
+    low = re.sub(r"\bon (?:its |the )?end\b", "upright", low)
+    low = re.sub(_UP_END, "upright", low)
+    low = re.sub(r"\b(?:with )?(?:its |the )?head (?:is |resting |sitting )?on the (?:bottom|floor)\b", "upright", low)
+    low = re.sub(r"\b(leaning|leant|leaned|resting|propped|lying|tilted)(?: up)? (?:on|upon|against) the " + _BLOCK + r"\b", r"\1", low)
+    low = re.sub(r"\b(?:up )?against the " + _BLOCK + r"\b", "", low)
+    low = re.sub(r"\b(?:right )?(?:next to|beside|alongside|by) the (" + _BLOCK + r")\b", r"nearest the \1", low)
+    low = re.sub(r"\b(should|must|needs? to|has to|have to|is to|are to|ought to|shall|will) be left\b(?! (?:alone|untouched|unmoved|out|behind|there|as|where|in place|be))", r"\1 be placed", low)
+    out = []
+    for seg in re.split(r"(?<=[.;])", low):
+        m = _LEAVE_NP.search(seg)
+        if m and re.search(r"\b(?:in|inside|into) the tray\b", seg[m.end():]) \
+                and not re.search(r"\b(?:alone|untouched|unmoved|as (?:it|they) (?:is|are)|where (?:it|they) (?:is|are|lies?|sits?))\b", seg):
+            seg = seg[:m.start()] + "place " + seg[m.start(1):]
+        out.append(seg)
+    return re.sub(r"\s+", " ", "".join(out))
+
+
 def normalise(text):
     low = " " + str(text).lower().replace("\u2019", "'").replace("\u2018", "'") + " "
     for a, b in SYNONYMS:
         low = re.sub(r"\b" + a + r"(e?s)?\b", b, low)
-    return low.strip()
+    return _plain_wordings(low).strip()
 
 
 def _where(word):
