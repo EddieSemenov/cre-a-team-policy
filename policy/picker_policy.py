@@ -72,6 +72,11 @@ class PickerPolicy(Policy):
                 held = self.planner.holding(_rgb(obs["images"]["wrist"]), (obs.get("proprio") or {}).get("gripper"))
             except Exception:
                 held = True
+            try:
+                if held:       # a staged opening follows the width this grasp reads, not the nominal one
+                    self.planner.trim_release(self.plan[k:], (obs.get("proprio") or {}).get("gripper"))
+            except Exception:
+                pass
             print(f"[picker] ep={ep} step={step} grasp check: {'held' if held else 'EMPTY, abort'}", flush=True)
             if not held:
                 self.plan, self.plan_start, k = abort, step, 0

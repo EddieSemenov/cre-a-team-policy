@@ -316,6 +316,16 @@ class Planner:
         last["seen"], last["skips"] = seen, skips
         return None, last
 
+    def trim_release(self, actions, grip):
+        """Called with the gripper reading at the grasp check: a staged opening is planned for the reading the
+        part's nominal width gives (release_ref); shift its steps by what this grasp reads instead."""
+        ref = getattr(self, "release_ref", None)
+        if ref is None or grip is None or not (0.05 < float(grip) < 0.95) or abs(float(grip) - ref) > GRIP_TRIM_MAX:
+            return
+        for a in actions:
+            if 0.0 < a["gripper"] < 1.0:
+                a["gripper"] = float(a["gripper"] + float(grip) - ref)
+
     def _seat(self, fxy, Rf):
         """Origin and axes to measure seat positions from: the fitted fixture pose when this look has one."""
         sp = getattr(self, "seat_pose", None)
@@ -575,6 +585,7 @@ class Planner:
         pos0, R0 = arm.tip(q)
         closed_at, check = None, None
         self.checks = []
+        self.release_ref = info.get("release_ref")     # the gripper reading the staged opening was planned for
         for pos, R, grip, speed, hold in wps:
             seg, ok = self._cartesian(q, pos0, R0, pos, R, speed)
             if not ok:
@@ -587,7 +598,10 @@ class Planner:
                 # just lifted the part: stop here, look at the fingers, and abort if they came up empty
                 qs += [q] * 3; grips += [CLOSED] * 3
                 check = (len(qs) - 1, q.copy(), pos.copy())
-            if grip == CLOSED and g == OPEN:
+            if isinstance(grip, (tuple, list)):       # a staged opening: one step per value, standing at this waypoint
+                qs += [q] * len(grip); grips += [float(v) for v in grip]
+                grip = float(grip[-1])
+            if grip == CLOSED and g != CLOSED:
                 closed_at = pos[2]
             g = grip
             qs += [q] * hold; grips += [g] * hold
@@ -1384,6 +1398,55 @@ def _plan_unlean(self, part, parts, info):
 Planner._plan_unlean = _plan_unlean
 
 
+# Letting go over a seat. The scorer starts its 6-step hold as soon as the part is free of the fingers, at rest
+# and inside the pass tolerance, and Q is the lowest sample of that hold. A part let go a few millimetres up is
+# measured while it is still coming down (a washer sinks about 1.4 mm per step: 30 of 32 washers over a hole
+# were limited by height, mean Q 0.39), and fingers thrown open push it sideways. So the part is brought to
+# rest on its seat and the fingers are opened in stages: it stays between the pads until it lies there.
+# Gripper reading (= command, 0 shut .. 1 open) with a part of this width (m) between the pads, measured; with
+# no part the pads open 1 mm per 0.0066 of command (command steps held 12 control steps each).
+GRIP_READ = ((0.016, 0.144), (0.030, 0.240), (0.036, 0.289), (0.046, 0.357), (0.055, 0.418), (0.060, 0.444))
+GRIP_PER_M = 6.6
+# The fingers give: the pads stay on a held part until the command is this far past the held reading (a washer
+# resting on the block let go between readings 0.513 and 0.519, held at 0.444).
+GRIP_SLACK = 0.072
+GRIP_TRIM_MAX = 0.03     # a grasp reading further than this from the planned one is not used to shift the opening
+STAGED_FIRST, STAGED_LAST = 0.001, 0.006     # opening past the part's width: first, and at the end of the ramp (m)
+STAGED_WAIT, STAGED_RAMP = 3, 4              # steps at the first opening (one to get there, two waiting), steps of the ramp
+
+
+def _grip_read(width):
+    """The gripper reading with a part of this width held."""
+    w, r = zip(*GRIP_READ)
+    return float(np.interp(width, w, r) + GRIP_PER_M * (max(width - w[-1], 0.0) + min(width - w[0], 0.0)))
+
+
+def _staged_open(width, settle=0):
+    """(gripper commands, one per step, that let a part of this width go gently; the held reading they assume):
+    shut while the arm settles, the pads 1 mm off the part for 2 steps, a ramp to 6 mm over 4 steps, 2 more
+    steps there. The grip loosens before the pads leave, so a part held a little high slides down onto its seat."""
+    r = _grip_read(width)
+    first, last = r + GRIP_SLACK + GRIP_PER_M * STAGED_FIRST, r + GRIP_SLACK + GRIP_PER_M * STAGED_LAST
+    return ([CLOSED] * settle + [first] * STAGED_WAIT + [first + (last - first) * i / STAGED_RAMP for i in range(1, STAGED_RAMP + 1)]
+            + [last] * 2), r
+
+
+def _staged_close(width):
+    """Gripper commands, one per step, to close on a flat part without knocking it: quickly to CLOSE_PRE past
+    its width, then about 3 mm per step until the pads press, then shut. Fingers thrown shut from fully open
+    hit a washer hard enough to lift it 5 mm and leave it tilted 5 to 10 degrees in the hand."""
+    r = _grip_read(width)
+    a, b = r + GRIP_PER_M * CLOSE_PRE, r - GRIP_PER_M * 0.002
+    return [a] * CLOSE_WAIT + [a + (b - a) * i / CLOSE_RAMP for i in range(1, CLOSE_RAMP + 1)] + [CLOSED]
+
+
+CLOSE_PRE, CLOSE_WAIT, CLOSE_RAMP = 0.027, 4, 10
+WASHER_SOFT_CLOSE = True # False: the old grasp (pads pressed on the table, fingers thrown shut)
+WASHER_GRASP_Z = 0.1355  # pad tips 2 mm above the table once closed on a 60 mm washer (they are 133.6 mm below the TCP)
+WASHER_GRASP_SETTLE = 6
+WASHER_STAGED = True     # False: the old release (4 mm up, fingers thrown open)
+WASHER_SETTLE = 4        # steps the arm stands over the hole before the fingers start to open
+WASHER_REST = 0.0005     # how far above the block top the washer's lower face is when it is let go (m)
 WASHERS = [(0.024, "m12"), (0.030, "m16"), (0.037, "m20"), (0.060, "m33")]   # outer diameter -> size
 WASHER_PLACE_FIX = np.array([-0.0015, 0.0065])   # measured washer landing bias over 6 seeds
 WASHER_BORE = {"m12": "m16", "m16": "m16", "m20": "m16", "m33": "m30"}       # the hole each one lies over
@@ -1431,18 +1494,42 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     release_z = BLOCK_TOP + 0.004 + grasp_z      # washer bottom just above the block top
     look_p, look_R = arm.tip(LOOK_Q)
     info.update(mode="washer_hole", washer=(xy.round(3).tolist(), round(od, 3)), size=size, bore=bore.round(3).tolist())
-    wps = [
-        (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
-        (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
-        (np.r_[xy, grasp_z], Rg, OPEN, SLOW_D, 2),
-        (np.r_[xy, grasp_z], Rg, CLOSED, SLOW_D, 14),
+    if WASHER_SOFT_CLOSE:
+        grasp_z = WASHER_GRASP_Z
+        release_z = BLOCK_TOP + 0.004 + grasp_z
+        wps = [
+            (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
+            (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
+            (np.r_[xy, grasp_z], Rg, OPEN, SLOW_D, WASHER_GRASP_SETTLE),
+            (np.r_[xy, grasp_z], Rg, _staged_close(WASHER_OD.get(size, od)), SLOW_D, 8),
+        ]
+    else:
+        wps = [
+            (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
+            (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
+            (np.r_[xy, grasp_z], Rg, OPEN, SLOW_D, 2),
+            (np.r_[xy, grasp_z], Rg, CLOSED, SLOW_D, 14),
+        ]
+    wps += [
         (np.r_[xy, release_z + 0.08], Rg, CLOSED, SLOW_D * 1.5, 0),
         (np.r_[bore, release_z + 0.08], Rg, CLOSED, MAX_D, 0),
-        (np.r_[bore, release_z], Rg, CLOSED, SLOW_D, 6),
-        (np.r_[bore, release_z], Rg, OPEN, SLOW_D, 14),
-        (np.r_[bore, release_z + 0.08], Rg, OPEN, MAX_D, 0),
-        (look_p, look_R, OPEN, MAX_D, 0),
     ]
+    if WASHER_STAGED:
+        rest_z = BLOCK_TOP + WASHER_REST + grasp_z
+        stages, info["release_ref"] = _staged_open(WASHER_OD.get(size, od), settle=WASHER_SETTLE)
+        wps += [
+            (np.r_[bore, rest_z + 0.012], Rg, CLOSED, SLOW_D, 0),
+            (np.r_[bore, rest_z], Rg, stages, SLOW_D * 0.25, 0),
+            (np.r_[bore, rest_z + 0.01], Rg, stages[-1], SLOW_D * 0.2, 0),       # straight up, slowly at first
+            (np.r_[bore, release_z + 0.08], Rg, OPEN, MAX_D, 0),
+        ]
+    else:
+        wps += [
+            (np.r_[bore, release_z], Rg, CLOSED, SLOW_D, 6),
+            (np.r_[bore, release_z], Rg, OPEN, SLOW_D, 14),
+            (np.r_[bore, release_z + 0.08], Rg, OPEN, MAX_D, 0),
+        ]
+    wps.append((look_p, look_R, OPEN, MAX_D, 0))
     return self._execute(wps, info)
 
 
