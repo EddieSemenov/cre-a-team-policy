@@ -44,7 +44,8 @@ if a.notes:
     L += [open(a.notes).read().rstrip(), ""]
 head = subprocess.run(["git", "-C", os.path.dirname(os.path.dirname(HERE)), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 L += [f"## Branch and commit", f"`fix/cropnet`, head `{head}` (on `75382a2`, queue line 1). The farm arms ran the policy files of "
-      f"`{full}`; anything after it on the branch touches `tools/cropnet/` only. Not pushed, not merged.",
+      f"`{full}` with bolt labels only (`CN_KINDS=\"bolt\"`); the head makes that the default and otherwise differs only in tests and "
+      "`tools/cropnet/`. Not pushed, not merged.",
       f"Model file: `wt/cropnet/tools/cropnet/out/{a.run}/cropnet.onnx` ({tr['onnx_bytes'] // 1024} KB; also `rc-cropnet:/models/{a.run}/` on Modal). "
       "The policy reads `/weights/cropnet/cropnet.onnx` (`RC_WEIGHTS_DIR`): the file has to be uploaded to the Hugging Face weights "
       "repo under `cropnet/`. That upload is Eddie's step and is not done; without the file the policy runs on the rules alone.", "",
@@ -65,7 +66,6 @@ L += [f"## Branch and commit", f"`fix/cropnet`, head `{head}` (on `75382a2`, que
       "same farm totals, but a public episode lost on the fresh seeds, so it is off.)",
       "- **pose**, only when the pose probability is also at least `CN_SURE_POSE` = " + ("0.90" if "CN_SURE_POSE" not in a.sets else "2.0, that is never (this arm ran with the pose label off)") + ": bolt standing or lying "
       "(`_stand_size`, `_reads_standing`, the lying test in `_plan_bolt_hole`; in `_plan_bolt_standing_tray` only its standing reading counts and a short outline still gets the upright try first). A \"leaning\" answer changes nothing.",
-      "(`_is_flat_nut`, `_is_edge_nut`). A \"leaning\" answer changes nothing.",
       "",
       "Untouched: the oracle's labels, the leaning-bolt marks (`_mark_big_leaner`, `find_leaners`), `_same_part`, the tray skill's own "
       "pose reading, every grasp and motion. Below 0.90, or where the model and the rules split on bolt / not bolt, the rules decide as today.",
