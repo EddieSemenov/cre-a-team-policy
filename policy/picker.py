@@ -202,9 +202,9 @@ class Planner:
         parts = [p for p in parts if not (abs((Rf.T @ (p["xy"] - tray))[0]) < 0.07 and abs((Rf.T @ (p["xy"] - tray))[1]) < 0.13)]
         on_fixture = lambda p: bool(np.all(np.abs(Rf.T @ (p["xy"] - fxy)) < FOOT_HALF + 0.012))
         info["parts"] = len(parts)
-        if not parts:
-            return None, info
         low = _normalise(instruction)
+        if not parts and "bolt" not in low:
+            return None, info
         info["instruction"] = low
         free = [p for p in parts if not on_fixture(p)]
         for p in free:                       # an M24 or M30 on its head against the block: a bolt, not a nut
@@ -222,6 +222,8 @@ class Planner:
                           "mean_r": 0.0, "af_hex": 0.0, "hex_corner": None, "px": ln["px"],
                           "uv": np.zeros((0, 2), int), "fix": (fxy, Rf)}
                     free.append(lp); parts.append(lp)
+        if not parts:        # an empty table and no bolt leaning on the block either
+            return None, info
         # The instruction as ordered clauses (parse.py): which part goes to which seat. Each clause keeps its
         # own tries and a "placed" flag; a clause that is placed is never run again, on any part.
         todo = [c for c in clauses if c["skill"]]
