@@ -231,6 +231,33 @@ class Planner:
         return held
 
     def plan(self, rgb: np.ndarray, instruction: str):
+        """One look, one plan. When the look ends with no plan because the only bolt in sight is not the one
+        asked for (the refusal that leaves an episode at zero), the same picture is read again with two gates
+        open, one after the other: first the crop classifier may call an outline a bolt that the rules call
+        something else (where it is sure), then the search for a bolt leaning on the block also runs. Looks
+        that give a plan, and looks that refuse nothing, are untouched."""
+        lq = getattr(self, "look_q", None)
+        self._relax = 0
+        plan, info = self._plan_once(rgb, instruction)
+        if plan is not None or not RELAX_REFUSAL or getattr(self, "cropnet", None) is None:
+            return plan, info
+        said = [str(x) for x in ((info or {}).get("skips") or [])] + [str((info or {}).get("skip"))]
+        if not any("which the instruction does not ask for" in x for x in said):
+            return plan, info
+        for level in (1, 2):
+            self.look_q, self._relax = lq, level
+            try:
+                plan2, info2 = self._plan_once(rgb, instruction)
+            except Exception:
+                plan2, info2 = None, None
+            finally:
+                self._relax = 0
+            if plan2 is not None:
+                info2["relaxed"] = level
+                return plan2, info2
+        return plan, info
+
+    def _plan_once(self, rgb: np.ndarray, instruction: str):
         arm = self.arm
         if not isinstance(instruction, str):   # be liberal: a phrasing object instead of plain text
             instruction = (instruction.get("text", "") if isinstance(instruction, dict) else str(instruction or ""))
@@ -289,7 +316,7 @@ class Planner:
             # ... or names a bolt size that no bolt in sight has ("the M16 bolt" beside a lying M24)
             sized = {c["size"] for c in clauses if c["kind"] in ("bolt", None) and c.get("size") in BOLTS}
             unseen = any(not any(_is_bolt(p) and _bolt_size(p) == sz for p in free) for sz in sized)
-            if seen_bolts < _bolts_named(low) or unseen:
+            if seen_bolts < _bolts_named(low) or unseen or getattr(self, "_relax", 0) >= 2:
                 for ln in P.find_leaners(rgb, cyan, cp, cR, arm.cam_fovy, fxy, Rf)[:1]:
                     lp = {"lean": True, "xy": fxy + Rf @ np.array([LEAN_FACE_X + LEAN_AXIS_OUT, ln["y"]]),
                           "lean_y": ln["y"], "axis": Rf[:, 0].copy(), "length": 0.050, "width": 0.016, "hexness": 0.0,
@@ -391,8 +418,10 @@ class Planner:
                 continue
             if r["kind"] is None or r["kind"] not in CN_KINDS or r["p"] < CN_SURE:
                 continue
-            if CN_BOLT_AGREE and (r["kind"] == "bolt") != _is_bolt(p):
+            if CN_BOLT_AGREE and (r["kind"] == "bolt") != _is_bolt(p) \
+                    and not (getattr(self, "_relax", 0) and r["kind"] == "bolt"):
                 continue                 # it may not make a bolt of what the rules call no bolt, nor the reverse
+                                         # (after a refusal it may make one: see plan)
             # The kit holds one of each part, and a part can show as two outlines (a standing bolt's head and
             # its smeared shank): only the largest outline called a given part carries the label. The others
             # stay with the rules, which is how they were handled before.
@@ -847,6 +876,11 @@ CN_KINDS = ("bolt",)
 # as no bolt and the search for a leaning one goes on. So the classifier refines inside the rules' split
 # (which bolt, standing or lying; nut or washer and its size) and does not move an outline across it.
 CN_BOLT_AGREE = True
+# 416 stand-in-tray episodes with truth (classifier session, 29 Nov 12:02): of 40 exact zeros, 16 are a goal
+# bolt in plain sight that the rules call no bolt while the classifier names it rightly at 0.92 to 0.96, and 15
+# are a goal bolt leaning on the block that is never searched for because the decoy bolt is in sight. All 31
+# end every look with the size refusal. Only then are these two gates opened (see Planner.plan).
+RELAX_REFUSAL = True
 
 
 def _cn(p):
