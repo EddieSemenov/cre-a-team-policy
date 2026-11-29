@@ -1452,7 +1452,9 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     # tuned on the old frame and is set by how the bolt drops, not by where the hole is taken to be.
     # A bolt that goes through a washer uses the frame the washer was laid in, whatever its size: the two
     # must meet on one axis.
-    old_frame = bolt.get("head_true") is not None or (size != "m16" and not info.get("through_washer"))
+    # Every bolt is aimed in the fitted seat frame. Truth on 200 fresh look scenes (29 Nov, tools/frame_truth.py):
+    # the fitted frame is 0.6 mm off at the median and never over 3 mm; the plain frame 4.5 mm, two in three over 3 mm.
+    old_frame = bolt.get("head_true") is not None
     sxy, sR = (fxy, Rf) if old_frame else self._seat(fxy, Rf)
     bore = sxy + sR @ bore_local
     info.update(mode="bolt_hole", bolt=(grip.round(3).tolist(), round(L, 3)), size=size, bore=bore.round(3).tolist())
