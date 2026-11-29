@@ -85,6 +85,14 @@ T = [
  ("Tray: the longer bolt and the washer. Fixture: the shorter bolt in its hole, the nut in its pocket.",
   [G("bolt", "tray", rank="max"), G("washer", "tray"), G("bolt", "hole", rank="min"), G("nut", "pocket")]),
  ("Insert the bolt into its hole through the washer.", [G("washer", "hole"), G("bolt", "hole")]),
+ # the outside check of 0cc828f (29 Nov): its exact sentences
+ ("Put the nut that is neither the largest nor the smallest in its pocket.", [G("nut", "pocket", rank="mid")]),
+ ("Put the bolt that is neither the longest nor the shortest in its hole.", [G("bolt", "hole", rank="mid")]),
+ ("Put each of the two nuts in its pocket.", [G("nut", "pocket", all=True)]),
+ ("Seat each of the three nuts in the pocket that fits it.", [G("nut", "pocket", all=True)]),
+ ("Put each of the three bolts in its hole.", [G("bolt", "hole", all=True)]),
+ ("Lay the washer over the middle-sized hole.", [G("washer", "hole", seat_size="m24")]),
+ ("Seat both parts in the fixture: the bolt in its hole and the nut in its pocket.", [G("bolt", "hole"), G("nut", "pocket")]),
  # others that must keep working
  ("Put the nut in its pocket after the bolt is in its hole.", [G("bolt", "hole"), G("nut", "pocket")]),
  ("Stand the bolt on its head in the tray.", [G("bolt", "tray", standing=True)]),

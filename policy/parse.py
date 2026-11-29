@@ -117,6 +117,18 @@ _WASHER_UNDER = re.compile(r"\b(?:the|a)\s+washer\s+(?:underneath|under|beneath|
 _NOT_RANK = re.compile(r"\b(bolt|nut|washer)\s+(?:that|which)\s+(?:is not|isn't|isnt|is n't)\s+(?:the\s+)?([a-z]+)(?:\s+(?:one|bolt|nut|washer))?\b")
 
 
+# "the nut that is neither the largest nor the smallest" = the middle one of three
+_NEITHER = re.compile(r"\b(bolt|nut|washer)\s+(?:that|which)\s+is\s+neither\s+(?:the\s+)?([a-z]+)\s+nor\s+(?:the\s+)?([a-z]+)"
+                      r"(?:\s+(?:one|bolt|nut|washer))?\b")
+# "each of the two nuts", "all of the three bolts": every part of that kind
+_EACH_OF = re.compile(r"\b(?:each|every|both|all)\s+(?:one\s+)?of\s+(?:the\s+)?(?:(?:two|three|four|2|3|4)\s+)?(bolt|nut|washer)s\b")
+
+
+def _neither(m):
+    a, b = RANK_OF.get(m.group(2)), RANK_OF.get(m.group(3))
+    return ("medium " + m.group(1)) if {a, b} == {"min", "max"} else m.group(0)
+
+
 def _not_rank(m):
     r = RANK_OF.get(m.group(2))
     if r not in ("min", "max"):
@@ -129,6 +141,17 @@ COUNT = {"two": 2, "both": 2, "2": 2, "pair": 2, "three": 3, "3": 3, "four": 4, 
 HOLE_RANK = {"min": "m16", "mid": "m24", "max": "m30"}
 
 
+def _describes_seat(after):
+    """Does a rank word describe the seat that follows ("the middle-sized hole", "the largest hex pocket")
+    rather than stand for a part ("the smaller into its hole")?"""
+    for w in after:
+        if w in SEATS:
+            return True
+        if w in ("in", "into", "to", "inside", "onto", "on", "over", "through", "goes", "go", "first", "then"):
+            return False
+    return False
+
+
 def _colon(m):
     seat, body = m.group(1), m.group(2).strip()
     if seat in ("fixture", "block"):
@@ -137,7 +160,9 @@ def _colon(m):
 
 
 def _tokens(low):
+    low = _NEITHER.sub(_neither, low)
     low = _NOT_RANK.sub(_not_rank, low)
+    low = _EACH_OF.sub(lambda m: "all " + m.group(1) + "s", low)
     low = _SEAT_COLON.sub(_colon, low)
     low = _SEAT_FOR.sub(lambda m: m.group(2) + " in the " + m.group(1), low)
     low = _PARTITIVE.sub(lambda m: f" qof{m.group(1)} ", low)
@@ -197,6 +222,8 @@ def parse_instruction(text):
             nxt = ""
         if last_kind and base in RANK_OF and (base.endswith(("er", "est")) or RANK_OF[base] == "mid") \
                 and i > 0 and toks[i - 1] == "the" and nxt not in KINDS and nxt not in SEATS \
+                and not any(w in ("neither", "nor", "not", "isn", "than") for w in toks[max(0, i - 3):i]) \
+                and not _describes_seat(toks[i + 1:i + 4]) \
                 and nxt not in ("one", "ones", "of", "two", "three") and nxt not in RANK_OF and not _SIZE.match(nxt) \
                 and (nxt[:-2] if nxt.endswith("'s") else nxt) not in KINDS and nxt not in GENERIC \
                 and not any((w[:-2] if w.endswith("'s") else w) in KINDS or w in ("one", "ones") or w in GENERIC
@@ -217,6 +244,7 @@ def parse_instruction(text):
         if base in ("one", "ones") and last_kind and i > 0 and (toks[i - 1] in RANK_OF or toks[i - 1] in ("other", "remaining")):
             base = last_kind                            # "... and the smaller one in the tray"
         if base in KINDS:
+            pending = [m for m in pending if "n_parts" not in m]     # "both parts ...: the bolt ... and the nut ..."
             kind = last_kind = KINDS[base]
             j = i - 1
             while j >= 0:
@@ -282,7 +310,7 @@ def parse_instruction(text):
             seat = SEATS[base]
             j = i - 1
             while j >= 0 and (toks[j] in ("the", "its", "their", "a", "matching", "own", "correct", "right", "hex",
-                                          "proper", "corresponding", "mouth", "of") or toks[j].endswith("'s")
+                                          "proper", "corresponding", "mouth", "of", "sized", "size") or toks[j].endswith("'s")
                               or _SIZE.match(toks[j]) or toks[j] in RANK_OF):
                 if toks[j] == "hex" and seat == "hole":
                     seat = "pocket"                     # "the hex hole"
@@ -354,6 +382,9 @@ def parse_instruction(text):
             for c in idx:
                 clauses[c]["standing"] = clauses[c]["kind"] in ("bolt", None) and clauses[c]["seat"] == "tray"
         prev_end = at + 1
+    if any(c["kind"] for c in clauses):                 # the parts are named: a kind-less summary is not one more goal
+        clauses = [c for c in clauses if "n_parts" not in c]
+        seat_spans = []
     out = []
     for c in clauses:
         c.pop("_at", None)
