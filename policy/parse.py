@@ -88,7 +88,7 @@ def _plain_wordings(low):
     low = re.sub(r"\b(leaning|leant|leaned|resting|propped|lying|tilted)(?: up)? (?:on|upon|against) the " + _BLOCK + r"\b", r"\1", low)
     low = re.sub(r"\b(?:up )?against the " + _BLOCK + r"\b", "", low)
     low = re.sub(r"\b(?:right )?(?:next to|beside|alongside|by) the (" + _BLOCK + r")\b", r"nearest the \1", low)
-    low = re.sub(r"\b(should|must|needs? to|has to|have to|is to|are to|ought to|shall|will) be left\b", r"\1 be placed", low)
+    low = re.sub(r"\b(should|must|needs? to|has to|have to|is to|are to|ought to|shall|will) be left\b(?! (?:alone|untouched|unmoved|out|behind|there|as|where|in place|be))", r"\1 be placed", low)
     out = []
     for seg in re.split(r"(?<=[.;])", low):
         m = _LEAVE_NP.search(seg)
