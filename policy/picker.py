@@ -87,6 +87,9 @@ class Planner:
         self.washer_tries = 0
         self.stand_tries = 0
         self.lean_tries = 0
+        self.lay_tries = 0
+        self.lay_last = None     # where a bolt was when laying it down was last tried
+        self.laid = None         # (where, size) a standing bolt was laid on its side
         self.clauses = None      # the instruction as ordered clauses, each with its own state (see plan)
         self.clause_text = None
         self.pending = None      # the pick-and-place now running: which clause, what it took, was it held
@@ -757,7 +760,7 @@ def _edge_af(p):
     return max(p["length"] / 1.08, 1.4 * p["width"])
 
 
-COUNTERS = ("nut_tries", "hole_tries", "hole_knocks", "washer_tries", "stand_tries", "lean_tries", "stand_flip")
+COUNTERS = ("nut_tries", "hole_tries", "hole_knocks", "washer_tries", "stand_tries", "lean_tries", "stand_flip", "lay_tries")
 TRAY_TRIES = 4           # per tray clause, when another clause is still waiting
 STAYED = 0.020           # a part within this of where it lay at the last pick has not been moved (m)
 SPECK = 0.00015          # outline area (m2) under which an unlabelled blob is not a part (an M12 nut is 0.0003)
@@ -950,6 +953,118 @@ def _head_end(arm, part, z):
     return head - FLAT_BIAS, tip - FLAT_BIAS
 
 
+LAY_TRIES = 2
+LAY_TILTS = (60.0, 45.0)            # degrees the upright bolt is tipped before it is let go
+
+
+def _over_block(xy, fxy, Rf, pad):
+    """Is a table point inside the fixture's footprint grown by `pad`?"""
+    loc = Rf.T @ (np.asarray(xy, float)[:2] - fxy)
+    return bool(abs(loc[0]) < FOOT_HALF[0] + pad and abs(loc[1]) < FOOT_HALF[1] + pad)
+
+
+def _pre_open(c, yv, d, fxy, Rf):
+    """Gripper opening for a straight-down approach at c with the fingers along yv: fully open, unless an
+    open finger (85 mm out) would come down on the block; then just wider than the shank. None when even
+    that does not fit. (A finger that lands on the block stops the arm short, and the jammed pads read as
+    a part in the hand.)"""
+    yv = np.asarray(yv, float)[:2]
+    if not any(_over_block(c + sg * 0.085 * yv, fxy, Rf, 0.025) for sg in (1.0, -1.0)):
+        return OPEN
+    if any(_over_block(c + sg * (d / 2 + 0.030) * yv, fxy, Rf, 0.008) for sg in (1.0, -1.0)):
+        return None
+    return float(np.clip((d + 0.030) / 0.153, 0.3, 1.0))
+
+
+def _plan_laydown(self, part, parts, fxy, Rf, info):
+    """Lay a bolt that stands on its head on its side: grip the shank straight down just above the head,
+    lift 5 cm, carry it upright 9 cm away from the fixture (6 or 12 cm, or up to 90 degrees off that line,
+    when another part or the edge of the work area is in the way), tip it there so the head stays low and
+    the tip goes on in the carry direction, let go with its lowest point 12 mm over the table, rise and look.
+    The fingers close across the carry direction, and beside the block they come down only just wider than
+    the shank."""
+    arm = self.arm
+    self.lay_tries = getattr(self, "lay_tries", 0) + 1
+    near = [p for p in parts if p is not part and not p.get("kind") and not p.get("lean") and len(p.get("uv", ())) >= 12
+            and max(p["length"], p["width"]) < 0.07 and np.linalg.norm(p["xy"] - part["xy"]) < 0.13]
+    size, foot, gap = min((_standing_axis(arm, g, sizes=("m24", "m30")) for g in [[part]] + [[part, p] for p in near]),
+                          key=lambda r: r[2])
+    length, head_h, d, _ = BOLTS[size]
+    depth = 0.138 - (0.024 / 0.067) * (d / 2)        # TCP to the pad tips when closed on this shank
+    gz = head_h + 0.006 + depth                      # pad tips 6 mm above the head
+    n = foot - fxy
+    n = n / max(float(np.linalg.norm(n)), 1e-9)
+    others = [p for p in parts if p is not part and not p.get("lean") and np.linalg.norm(p["xy"] - foot) > 0.05]
+    room = lambda c: min([float(np.linalg.norm(p["xy"] - c)) - 0.5 * p["length"] for p in others] or [1.0])
+    inside = lambda c: 0.35 <= c[0] <= 0.85 and -0.48 <= c[1] <= 0.35 and float(np.linalg.norm(c - fxy)) > 0.22
+    # The tool leans the way the tip falls, so the wrist ends about 20 cm further on in the carry direction:
+    # that point must stay well inside the arm's safety box, and the bolt must not fall onto the block.
+    # Directions: straight away from the fixture first, then round to either side.
+    wrist_in = lambda w: 0.30 <= w[0] <= 0.88 and -0.52 <= w[1] <= 0.38
+    spots = []
+    for dd in (0.09, 0.06, 0.12):
+        for deg in (0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0, 180.0):
+            c, s2 = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+            go = np.array([c * n[0] - s2 * n[1], s2 * n[0] + c * n[1]])
+            put = foot + dd * go
+            if inside(put) and room(put) > 0.07 and wrist_in(put + 0.20 * go) \
+                    and not any(_over_block(put + k * (length + head_h) * go, fxy, Rf, 0.04) for k in (0.5, 1.0)):
+                spots.append(put)
+    good = spots
+    if not good:
+        to = np.array([0.62, -0.28]) - foot
+        good = [foot + 0.09 * to / max(float(np.linalg.norm(to)), 1e-9)]
+    _, Rl = arm.tip(LOOK_Q)
+    cur = math.atan2(Rl[1, 1], Rl[0, 1])
+    look_p, look_R = arm.tip(LOOK_Q)
+    r_head = HEAD_AF[size] / math.sqrt(3.0)
+    info.update(mode="laydown", bolt=(foot.round(3).tolist(), round(part["length"], 3)), size=size, head_tip_gap=round(float(gap), 4))
+    out = info
+    tried = 0
+    for put in good:
+        go = put - foot
+        go = go / max(float(np.linalg.norm(go)), 1e-9)
+        t = np.array([-go[1], go[0]])
+        pre = _pre_open(foot, t, d, fxy, Rf)
+        if pre is None:
+            continue
+        tried += 1
+        if tried > 3:
+            break
+        Rg = _down(_near_yaw(math.atan2(t[1], t[0]), cur, math.pi))
+        yf = Rg[:, 1]
+        K = np.array([[0, -yf[2], yf[1]], [yf[2], 0, -yf[0]], [-yf[1], yf[0], 0]])
+        for deg in LAY_TILTS:
+            a = math.radians(deg)
+            Rt = (np.eye(3) + math.sin(a) * K + (1 - math.cos(a)) * K @ K) @ Rg
+            if Rt[:2, 2] @ go > 0:                   # the pads (and the head) must swing back, the tip on
+                Rt = (np.eye(3) - math.sin(a) * K + (1 - math.cos(a)) * K @ K) @ Rg
+            appr = Rt[:, 2]
+            low = (head_h + 0.006) * math.cos(a) + r_head * math.sin(a)      # pad tips down to the head's lowest corner
+            tcp = np.r_[put - depth * appr[:2], 0.012 + low - depth * appr[2]]
+            wps = ([(np.r_[foot, 0.32], Rg, pre, MAX_D, 12)] if pre != OPEN else []) + [   # narrow above the block top
+                (np.r_[foot, HOVER], Rg, pre, MAX_D, 0),
+                (np.r_[foot, gz + 0.05], Rg, pre, MAX_D, 0),
+                (np.r_[foot, gz], Rg, pre, SLOW_D, 2),
+                (np.r_[foot, gz], Rg, CLOSED, SLOW_D, 14),
+                (np.r_[foot, gz + 0.05], Rg, CLOSED, SLOW_D, 0),
+                (np.r_[put, gz + 0.05], Rg, CLOSED, SLOW_D * 1.5, 0),
+                (tcp, Rt, CLOSED, SLOW_D, 2),
+                (tcp, Rt, OPEN, SLOW_D, 10),
+                (np.r_[tcp[:2], 0.25], Rg, OPEN, MAX_D, 8),
+                (look_p, look_R, OPEN, MAX_D, 0),
+            ]
+            more = dict(info, put=put.round(3).tolist(), tilt=deg)
+            if pre != OPEN:
+                more["narrow"] = True
+            plan, out = self._execute(wps, more)
+            if plan is not None:
+                self.laid = (np.array(put, float), size)
+                return plan, out
+    out["skip"] = "no safe way to lay the standing bolt down"
+    return None, out
+
+
 def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     """Pick the named bolt by its shank near the head, turn it tip-down and drop it into its bore."""
     arm = self.arm
@@ -966,6 +1081,20 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
         return self._plan_unlean(bolt, parts, info)      # laid down first, then taken as a lying bolt
     if bolt.get("lean"):
         return self._plan_lean_hole(bolt, parts, fxy, Rf, info)
+    # A big bolt on its head (M24, M30: an outline too wide for an M16) reads from above like a short lying
+    # bolt of the next size down. It is laid on its side first and taken lying at the next look. One try per
+    # place: an outline that is still there afterwards was no standing bolt.
+    last = getattr(self, "lay_last", None)
+    if not bolt.get("pose") and bolt["width"] >= 0.021 and getattr(self, "lay_tries", 0) < LAY_TRIES \
+            and not (last is not None and np.linalg.norm(bolt["xy"] - last) < 0.03) and _reads_standing(bolt, arm):
+        self.lay_last = np.array(bolt["xy"], float)
+        plan, out = _plan_laydown(self, bolt, parts, fxy, Rf, dict(info))
+        if plan is not None:
+            return plan, out
+    laid = getattr(self, "laid", None)
+    if laid is not None and np.linalg.norm(bolt["xy"] - laid[0]) < 0.13 and _bolt_size(bolt) == "m16" \
+            and not bolt.get("pose"):
+        bolt["size"] = laid[1]       # just laid down here as an M24 or M30: a short outline is that bolt half seen
     L = bolt["length"]
     size = _bolt_size(bolt)
     length, head_h, d, bore_local = BOLTS[size]
@@ -1179,8 +1308,7 @@ def _reads_standing(p, arm):
     a 16 mm stick), and, from 80 mm up, not one whose far end is the wider one or narrower than 26 mm (the
     tray skill's test for a lying M24). Truth set, 624 bolt outlines, together with the length rule:
     standing M16 13 of 24, M24 15 of 18, M30 75 of 88 read standing (length rule alone 9, 8, 12); lying
-    bolts read lying 146 of 169, 194 of 210, 109 of 115 (147, 198, 113). A wrong reading costs one try:
-    the next one takes the other reading."""
+    bolts read lying 146 of 169, 194 of 210, 109 of 115 (147, 198, 113). A wrong reading costs one try."""
     if len(p.get("uv", ())) < 12:
         return False
     cp, cR = arm.camera(LOOK_Q)
@@ -1443,25 +1571,6 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info, target=None):
 
 
 CAM_IN_TOOL = np.array([-0.11, 0.014, -0.067])     # wrist camera centre in the tool frame (z = approach)
-
-
-def _over_block(xy, fxy, Rf, pad):
-    """Is a table point inside the fixture's footprint grown by `pad`?"""
-    loc = Rf.T @ (np.asarray(xy, float)[:2] - fxy)
-    return bool(abs(loc[0]) < FOOT_HALF[0] + pad and abs(loc[1]) < FOOT_HALF[1] + pad)
-
-
-def _pre_open(c, yv, d, fxy, Rf):
-    """Gripper opening for a straight-down approach at c with the fingers along yv: fully open, unless an
-    open finger (85 mm out) would come down on the block; then just wider than the shank. None when even
-    that does not fit. (A finger that lands on the block stops the arm short, and the jammed pads read as
-    a part in the hand.)"""
-    yv = np.asarray(yv, float)[:2]
-    if not any(_over_block(c + sg * 0.085 * yv, fxy, Rf, 0.025) for sg in (1.0, -1.0)):
-        return OPEN
-    if any(_over_block(c + sg * (d / 2 + 0.030) * yv, fxy, Rf, 0.008) for sg in (1.0, -1.0)):
-        return None
-    return float(np.clip((d + 0.030) / 0.153, 0.3, 1.0))
 
 
 def _stand_flat(self, parts, fxy, Rf, tray, info, bolt, grip, Rg, grasp_z, a, head_in_x, s_grip, d):
