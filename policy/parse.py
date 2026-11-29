@@ -30,7 +30,8 @@ from __future__ import annotations
 
 import re
 
-SYNONYMS = [("compartment", "tray"), ("bin", "tray"), ("container", "tray"), ("box", "tray"), ("basket", "tray"),
+SYNONYMS = [("tub", "tray"), ("receptacle", "tray"), ("basin", "tray"), ("bowl", "tray"), ("bucket", "tray"),
+            ("crate", "tray"), ("caddy", "tray"), ("pan", "tray"), ("compartment", "tray"), ("bin", "tray"), ("container", "tray"), ("box", "tray"), ("basket", "tray"),
             ("dish", "tray"), ("recess", "pocket"), ("socket", "pocket"), ("cavity", "pocket"),
             ("hexagonal", "hex"), ("hexagon", "hex"), ("bore", "hole"), ("opening", "hole"), ("aperture", "hole"),
             ("screw", "bolt"), ("ring", "washer")]
@@ -63,7 +64,11 @@ _MM = {"bolt": {16: "m16", 24: "m24", 30: "m30", 50: "m16", 70: "m24", 100: "m30
 _BLOCK = r"(?:fixture|block|jig)"
 _UP_END = (r"\b(?:tip|shank|shaft|threads?|threaded (?:end|part|section))\b"
            r"(?: (?:is|are|pointing|points|point|pointed|sticking|facing|faces|aimed))*(?: straight)? up(?:wards?)?\b")
-_LEAVE_NP = re.compile(r"\bleave ((?:the|that|this) (?:[\w'-]+ ){0,3}(?:bolt|nut|washer)s?\b)")
+_LEAVE_NP = re.compile(r"\b(?:leave|keep) ((?:the|that|this) (?:[\w'-]+ ){0,3}(?:bolt|nut|washer)s?\b)")
+_RANK_MAX = "|".join(sorted(RANK["max"], key=len, reverse=True))
+_RANK_MIN = "|".join(sorted(RANK["min"], key=len, reverse=True))
+_ALL_BUT = re.compile(r"\b(?:every|each|all(?: of)?(?: the)?) (bolt|nut|washer)s? (?:except|but|apart from|other than|besides|bar)"
+                      r"(?: for)? the (" + _RANK_MAX + "|" + _RANK_MIN + r")(?: one| \1)?\b")
 
 
 def _plain_wordings(low):
@@ -82,17 +87,19 @@ def _plain_wordings(low):
     if len(kinds) == 1:
         adj = "|".join(sorted(map(re.escape, RANK_OF), key=len, reverse=True)) + r"|m\d\d|other|remaining"
         low = re.sub(r"\b(" + adj + r") one\b", r"\1 " + next(iter(kinds)), low)
+    # "every bolt except the largest": the kit has three sizes of a kind, so the two smaller ones (never the third)
+    low = _ALL_BUT.sub(lambda m: "the two " + ("smaller" if m.group(2) in RANK["max"] else "larger") + " " + m.group(1) + "s", low)
     low = re.sub(r"\bon (?:its |the )?end\b", "upright", low)
     low = re.sub(_UP_END, "upright", low)
     low = re.sub(r"\b(?:with )?(?:its |the )?head (?:is |resting |sitting )?on the (?:bottom|floor)\b", "upright", low)
     low = re.sub(r"\b(leaning|leant|leaned|resting|propped|lying|tilted)(?: up)? (?:on|upon|against) the " + _BLOCK + r"\b", r"\1", low)
     low = re.sub(r"\b(?:up )?against the " + _BLOCK + r"\b", "", low)
     low = re.sub(r"\b(?:right )?(?:next to|beside|alongside|by) the (" + _BLOCK + r")\b", r"nearest the \1", low)
-    low = re.sub(r"\b(should|must|needs? to|has to|have to|is to|are to|ought to|shall|will) be left\b(?! (?:alone|untouched|unmoved|out|behind|there|as|where|in place|be))", r"\1 be placed", low)
+    low = re.sub(r"\b(should|must|needs? to|has to|have to|is to|are to|ought to|shall|will) be (?:left|kept)\b(?! (?:alone|untouched|unmoved|out|behind|there|as|where|in place|be))", r"\1 be placed", low)
     out = []
     for seg in re.split(r"(?<=[.;])", low):
         m = _LEAVE_NP.search(seg)
-        if m and re.search(r"\b(?:in|inside|into) the tray\b", seg[m.end():]) \
+        if m and re.match(r"(?:(?!\b(?:out|away|off|clear|and|then|but|while)\b)[^,])*?\b(?:in|inside|into) the tray\b", seg[m.end():]) \
                 and not re.search(r"\b(?:alone|untouched|unmoved|as (?:it|they) (?:is|are)|where (?:it|they) (?:is|are|lies?|sits?))\b", seg):
             seg = seg[:m.start()] + "place " + seg[m.start(1):]
         out.append(seg)
@@ -417,6 +424,9 @@ def _hole_named_after(text, clauses):
     """"the hole marked M24", "the hole for M24": the size follows the seat word. Taken when the sentence
     has one bolt going to a hole and names one such size."""
     sizes = {"m" + d for d in _HOLE_AFTER.findall(normalise(text))}
+    for c in clauses:                                  # only a bolt can be left standing: "leave it upright in the tray"
+        if c.get("standing") and c["seat"] == "tray" and c["kind"] is None:
+            c["kind"] = "bolt"
     holes = [c for c in clauses if c["seat"] == "hole"]
     if len(sizes) == 1 and len(holes) == 1 and holes[0]["kind"] == "bolt" and not holes[0].get("seat_size"):
         holes[0]["seat_size"] = next(iter(sizes))
