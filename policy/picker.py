@@ -1520,9 +1520,10 @@ def _reads_standing(p, arm, far_width=False):
     """A bolt on its head is smeared straight away from the camera. An outline that points within 25
     degrees of that line and fits no lying bolt is read as standing: not a lying M16 (52 to 68 mm long,
     a 16 mm stick), and, from 80 mm up, not one whose far end is the wider one or narrower than 26 mm (the
-    tray skill's test for a lying M24). Truth set, 624 bolt outlines, together with the length rule:
-    standing M16 13 of 24, M24 15 of 18, M30 75 of 88 read standing (length rule alone 9, 8, 12); lying
-    bolts read lying 146 of 169, 194 of 210, 109 of 115 (147, 198, 113). A wrong reading costs one try."""
+    tray skill's test for a lying M24), nor an outline with one end over 1.8 times wider than the other (a
+    lying bolt seen in part). Truth set, 624 bolt outlines, this test alone: lying bolts read lying 167 of
+    169, 210 of 210, 112 of 115; standing M16 9 of 24, M24 8 of 18, M30 67 of 88 read standing (the length
+    rule, used beside it, adds the short stubs). A wrong reading costs one try."""
     if len(p.get("uv", ())) < 12:
         return False
     cp, cR = arm.camera(LOOK_Q)
@@ -1544,6 +1545,8 @@ def _reads_standing(p, arm, far_width=False):
         return False
     if L >= 0.080 and (wf > 1.15 * wn or wf < 0.026):
         return False
+    if max(wn, wf) > 1.8 * max(min(wn, wf), 1e-4):
+        return False                     # one end far wider than the other: a lying bolt seen in part (head and a stub)
     return wf if far_width else True
 
 
