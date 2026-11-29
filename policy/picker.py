@@ -277,6 +277,8 @@ class Planner:
     def _clauses(self, instruction, low):
         if getattr(self, "clauses", None) is None or getattr(self, "clause_text", None) != instruction:
             cl = parse_instruction(instruction) or _keyword_clauses(low)
+            if any(c.get("fallback") for c in cl):      # a part named without a seat: its kind's own seat was assumed
+                print(f"[picker] parser fallback: {[(c['kind'], c['seat']) for c in cl if c.get('fallback')]} for {instruction!r}", flush=True)
             for c in cl:
                 c.update(skill=clause_skill(c), placed=False, count={}, mem=None, n_seen=0)
             self.clauses, self.clause_text, self.pending = cl, instruction, None
