@@ -942,7 +942,7 @@ def _head_end(arm, part, z):
 
 
 LAY_TRIES = 2
-LAY_TILTS = (60.0, 45.0, 30.0)      # degrees the upright bolt is tipped before it is let go
+LAY_TILTS = (60.0, 45.0)            # degrees the upright bolt is tipped before it is let go
 
 
 def _over_block(xy, fxy, Rf, pad):
@@ -985,12 +985,20 @@ def _plan_laydown(self, part, parts, fxy, Rf, info):
     others = [p for p in parts if p is not part and not p.get("lean") and np.linalg.norm(p["xy"] - foot) > 0.05]
     room = lambda c: min([float(np.linalg.norm(p["xy"] - c)) - 0.5 * p["length"] for p in others] or [1.0])
     inside = lambda c: 0.35 <= c[0] <= 0.85 and -0.48 <= c[1] <= 0.35 and float(np.linalg.norm(c - fxy)) > 0.22
+    # The tool leans the way the tip falls, so the wrist ends about 20 cm further on in the carry direction:
+    # that point must stay well inside the arm's safety box, and the bolt must not fall onto the block.
+    # Directions: straight away from the fixture first, then round to either side.
+    wrist_in = lambda w: 0.30 <= w[0] <= 0.88 and -0.52 <= w[1] <= 0.38
     spots = []
     for dd in (0.09, 0.06, 0.12):
-        for deg in (0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0):
+        for deg in (0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0, 180.0):
             c, s2 = math.cos(math.radians(deg)), math.sin(math.radians(deg))
-            spots.append(foot + dd * np.array([c * n[0] - s2 * n[1], s2 * n[0] + c * n[1]]))
-    good = [c for c in spots if inside(c) and room(c) > 0.07]
+            go = np.array([c * n[0] - s2 * n[1], s2 * n[0] + c * n[1]])
+            put = foot + dd * go
+            if inside(put) and room(put) > 0.07 and wrist_in(put + 0.20 * go) \
+                    and not any(_over_block(put + k * (length + head_h) * go, fxy, Rf, 0.04) for k in (0.5, 1.0)):
+                spots.append(put)
+    good = spots
     if not good:
         to = np.array([0.62, -0.28]) - foot
         good = [foot + 0.09 * to / max(float(np.linalg.norm(to)), 1e-9)]
