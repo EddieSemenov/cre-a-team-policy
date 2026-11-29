@@ -1209,7 +1209,7 @@ def _pre_open(c, yv, d, fxy, Rf):
     return float(np.clip((d + 0.030) / 0.153, 0.3, 1.0))
 
 
-def _plan_laydown(self, part, parts, fxy, Rf, info):
+def _plan_laydown(self, part, parts, fxy, Rf, info, sizes=("m24", "m30")):
     """Lay a bolt that stands on its head on its side: grip the shank straight down just above the head,
     lift 5 cm, carry it upright 9 cm away from the fixture (6 or 12 cm, or up to 90 degrees off that line,
     when another part or the edge of the work area is in the way), tip it there so the head stays low and
@@ -1220,7 +1220,7 @@ def _plan_laydown(self, part, parts, fxy, Rf, info):
     self.lay_tries = getattr(self, "lay_tries", 0) + 1
     near = [p for p in parts if p is not part and not p.get("kind") and not p.get("lean") and len(p.get("uv", ())) >= 12
             and max(p["length"], p["width"]) < 0.07 and np.linalg.norm(p["xy"] - part["xy"]) < 0.13]
-    size, foot, gap = min((_standing_axis(arm, g, sizes=("m24", "m30")) for g in [[part]] + [[part, p] for p in near]),
+    size, foot, gap = min((_standing_axis(arm, g, sizes=sizes) for g in [[part]] + [[part, p] for p in near]),
                           key=lambda r: r[2])
     length, head_h, d, _ = BOLTS[size]
     depth = 0.138 - (0.024 / 0.067) * (d / 2)        # TCP to the pad tips when closed on this shank
@@ -1261,6 +1261,8 @@ def _plan_laydown(self, part, parts, fxy, Rf, info):
         pre = _pre_open(foot, t, d, fxy, Rf)
         if pre is None:
             continue
+        if size == "m16":                            # the 9 g bolt: fingers only 51 mm apart on the way down
+            pre = min(pre, (d + 0.035) / 0.153)
         tried += 1
         if tried > 3:
             break
@@ -1322,6 +1324,19 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
             and not (last is not None and np.linalg.norm(bolt["xy"] - last) < 0.03) and _reads_standing(bolt, arm):
         self.lay_last = np.array(bolt["xy"], float)
         plan, out = _plan_laydown(self, bolt, parts, fxy, Rf, dict(info))
+        if plan is not None:
+            return plan, out
+    # An M16 on its head is never knocked over (the knock loses it: 0 of 48 two-bolt episodes with a standing
+    # M16): it is laid down the same way. Read from a thin outline that points away from the camera, or from a
+    # stub too short for a lying M16, away from the face bolts lean on.
+    loc16 = Rf.T @ (bolt["xy"] - fxy)
+    at_face = LEAN_FACE_X - 0.015 < loc16[0] < LEAN_FACE_X + 0.075 and abs(loc16[1]) < 0.13
+    if not bolt.get("pose") and not bolt.get("lean") and bolt["width"] < 0.021 and len(bolt.get("uv", ())) >= 12 \
+            and getattr(self, "lay_tries", 0) < LAY_TRIES and not at_face \
+            and not (last is not None and np.linalg.norm(bolt["xy"] - last) < 0.03) \
+            and (_reads_standing(bolt, arm) or bolt["length"] < 0.62 * sum(BOLTS["m16"][:2])):
+        self.lay_last = np.array(bolt["xy"], float)
+        plan, out = _plan_laydown(self, bolt, parts, fxy, Rf, dict(info), sizes=("m16",))
         if plan is not None:
             return plan, out
     laid = getattr(self, "laid", None)
