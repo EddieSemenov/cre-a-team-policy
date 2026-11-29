@@ -276,6 +276,9 @@ class Planner:
         free = [p for p in parts if not on_fixture(p)]
         for p in free:                       # an M24 or M30 on its head against the block: a bolt, not a nut
             _mark_big_leaner(p, fxy, Rf, cp, cR, arm.cam_fovy)
+        for p in free:                       # a bolt on its head in the open: sized by its tip face, not its smear
+            if (size := _stand_size(p, arm)) is not None:
+                p["stands"] = size
         # a small bolt leaning on the block is invisible to find_parts: add it as a part of its own when
         # the instruction names more bolts than the camera found, and let the bolt skills pull it off
         clauses = self._clauses(instruction, low)
@@ -784,6 +787,8 @@ def _bolt_size(p):
         return p.get("lean_size", "m16")
     if p.get("size") in BOLTS:
         return p["size"]
+    if p.get("stands"):
+        return p["stands"]
     L = p["length"]
     return "m16" if L < 0.073 else ("m24" if L < 0.102 else "m30")
 
@@ -894,6 +899,8 @@ def _size_key(p, c):
         return float(p["size"][1:])
     if p.get("lean"):                      # a leaning bolt: what it will measure once it lies on the table
         return LEAN_LYING_KEY[p.get("lean_size", "m16")]
+    if p.get("stands"):                    # a bolt on its head: likewise (from above it looks short)
+        return LEAN_LYING_KEY[p["stands"]]
     if c.get("skill") == "nut_pocket":
         return _nut_af(p) if _is_flat_nut(p) else _edge_af(p)
     return p["length"] * max(p["width"], 0.005)
@@ -1504,7 +1511,7 @@ def _lies_flat(p, cp, cR, fovy):
     return ang > 20.0 or wf > 1.15 * wn or wf < 0.026
 
 
-def _reads_standing(p, arm):
+def _reads_standing(p, arm, far_width=False):
     """A bolt on its head is smeared straight away from the camera. An outline that points within 25
     degrees of that line and fits no lying bolt is read as standing: not a lying M16 (52 to 68 mm long,
     a 16 mm stick), and, from 80 mm up, not one whose far end is the wider one or narrower than 26 mm (the
@@ -1532,7 +1539,19 @@ def _reads_standing(p, arm):
         return False
     if L >= 0.080 and (wf > 1.15 * wn or wf < 0.026):
         return False
-    return True
+    return wf if far_width else True
+
+
+def _stand_size(p, arm):
+    """Kit size of a bolt-like outline that reads as standing on its head, from the width of its far end
+    (the tip face: 15 / 23 / 30 mm at the median), else None. Truth set: 80 of 90 standing bolts sized
+    right; the misses read small (a bolt seen in pieces)."""
+    if p.get("kind") or p.get("lean") or not _is_bolt(p):
+        return None
+    wf = _reads_standing(p, arm, far_width=True)
+    if wf is False:
+        return None
+    return "m16" if wf < 0.019 else ("m24" if wf < 0.0275 else "m30")
 
 
 def _task_washer(p):
