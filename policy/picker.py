@@ -303,7 +303,11 @@ class Planner:
         free = [p for p in parts if not on_fixture(p)]
         for p in free:                       # an M24 or M30 on its head against the block: a bolt, not a nut
             _mark_big_leaner(p, fxy, Rf, cp, cR, arm.cam_fovy)
-        info["cn"] = self._second_opinion(rgb, free)
+        # Every goal of the instruction is a bolt standing in the tray: there a sure "bolt, standing" is followed
+        # even on an outline the rules call no bolt (see CN_STAND_CROSS). With any other goal nothing changes.
+        cl0 = self._clauses(instruction, low)
+        stand_goal = bool(cl0) and all(c["skill"] == "standing_tray" for c in cl0)
+        info["cn"] = self._second_opinion(rgb, free, stand_goal=stand_goal)
         for p in free:                       # a bolt on its head in the open: sized by its tip face, not its smear
             if (size := _stand_size(p, arm)) is not None:
                 p["stands"] = size
@@ -401,7 +405,7 @@ class Planner:
         last["seen"], last["skips"] = seen, skips
         return None, last
 
-    def _second_opinion(self, rgb, free):
+    def _second_opinion(self, rgb, free, stand_goal=False):
         """Ask the crop classifier about every outline off the fixture and keep its label on the part where
         it is sure (see CN_SURE). Returns what it changed, for the run log: (rules' label, its label, how
         sure) for each outline where the two differ. Without a model nothing is asked and nothing changes."""
@@ -418,7 +422,9 @@ class Planner:
                 continue
             if r["kind"] is None or r["kind"] not in CN_KINDS or r["p"] < CN_SURE:
                 continue
-            if CN_BOLT_AGREE and (r["kind"] == "bolt") != _is_bolt(p) \
+            cross = CN_STAND_CROSS and stand_goal and r["kind"] == "bolt" and r["pose"] == "standing" \
+                and r["p_pose"] >= CN_SURE_POSE
+            if CN_BOLT_AGREE and (r["kind"] == "bolt") != _is_bolt(p) and not cross \
                     and not (getattr(self, "_relax", 0) and r["kind"] == "bolt"):
                 continue                 # it may not make a bolt of what the rules call no bolt, nor the reverse
                                          # (after a refusal it may make one: see plan)
@@ -881,6 +887,12 @@ CN_BOLT_AGREE = True
 # are a goal bolt leaning on the block that is never searched for because the decoy bolt is in sight. All 31
 # end every look with the size refusal. Only then are these two gates opened (see Planner.plan).
 RELAX_REFUSAL = True
+# One crossing of that split: when every goal of the instruction is a bolt standing in the tray, an outline the
+# rules call no bolt is taken as a bolt where the classifier says "bolt, standing" with CN_SURE for the part and
+# CN_SURE_POSE for the pose. A bolt on its head is a short stub from above and the rules read it as a nut or as
+# nothing: on 416 fresh stand-in-tray episodes that was 16 of the 40 that scored nothing (12 a standing M16
+# beside an M24 decoy, refused at every look as "looks m24"), with the classifier right at 0.92 to 0.96 in all.
+CN_STAND_CROSS = True
 
 
 def _cn(p):
