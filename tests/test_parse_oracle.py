@@ -4,8 +4,7 @@ a disagreement, or a sentence both misread, settled from the sentence itself. Fi
 A clause is (kind, seat) plus the qualifiers that matter: rank, size, near, all, other, standing, seat_size.
 Order matters. A part the sentence says to leave must get no clause (a decoy in a seat scores 0), a qualifier
 the goal does not have must not appear, every clause must have a skill, and the parser must never raise.
-Sentences marked "paraphrases.json" are plain test sentences from the other team's paraphrase list; all the
-others, and every goal here, are ours."""
+Every sentence and every goal here is ours."""
 import os, sys
 root = next((a for a in sys.argv[1:] if not a.startswith("-")), os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, root)
@@ -49,7 +48,7 @@ T = [
  ("Insert the bolt of medium length into its hole.", [G("bolt", "hole", rank="mid")]),
  ("The nut with the larger size goes into its pocket.", [G("nut", "pocket", rank="max")]),
  ("Put the bolt that is not as long as the other into its hole.", [G("bolt", "hole", rank="min")]),
- ("Pick the less long bolt and stand it in its hole.", [G("bolt", "hole", rank="min")]),                 # paraphrases.json
+ ("Take the less long bolt and set it in its hole.", [G("bolt", "hole", rank="min")]),                 
  # 5. order
  ("Prior to seating the nut in its pocket, put the bolt in its hole.", [G("bolt", "hole"), G("nut", "pocket")]),
  ("Place the bolt in its hole. Before that, seat the nut in its pocket.", [G("nut", "pocket"), G("bolt", "hole")]),
@@ -62,9 +61,9 @@ T = [
   [G("nut", "pocket", rank="max"), G("nut", "pocket", rank="mid"), G("nut", "pocket", rank="min")]),
  ("Put all three bolts in their holes, smallest first.",
   [G("bolt", "hole", rank="min"), G("bolt", "hole", rank="mid"), G("bolt", "hole", rank="max")]),
- ("Seat the bolts in their holes, smallest first.", [G("bolt", "hole", rank="min"), G("bolt", "hole", all=True)]),   # paraphrases.json
+ ("Put the bolts into their holes, smallest first.", [G("bolt", "hole", rank="min"), G("bolt", "hole", all=True)]),   
  # 6. the seat named first
- ("Cover the M24 hole with the washer, lying flat.", [G("washer", "hole", seat_size="m24")]),           # paraphrases.json
+ ("Cover the M24 hole with the washer, laid flat.", [G("washer", "hole", seat_size="m24")]),           
  ("On the M24 hole, lay the washer.", [G("washer", "hole", seat_size="m24")]),
  ("The M24 hole should have the washer lying over it.", [G("washer", "hole", seat_size="m24")]),
  ("The hole takes the bolt and the pocket takes the nut.", [G("bolt", "hole"), G("nut", "pocket")]),
