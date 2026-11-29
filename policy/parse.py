@@ -195,6 +195,12 @@ def _tokens(low):
     low = _NEAR.sub(lambda m: f" qnear{_where(m.group(1))}min ", low)
     low = _FAR.sub(lambda m: f" qnear{_where(m.group(1))}max ", low)
     low = low.replace("on its head", "upright").replace("head down", "upright").replace("head-down", "upright")
+    low = re.sub(r"\bupside[- ]down\b|\binverted\b|\bhead[- ]first\b", "upright", low)
+    low = re.sub(r"\b(16|24|30|36)\s*mm\b", r"m\1", low)                       # "the 30 mm hole"
+    low = re.sub(r"\bsecond[- ](?:largest|biggest|smallest|longest|shortest|widest)\b", "middle", low)
+    # "the hole of the longest bolt", "the hole where the shortest bolt goes": the bolt is a landmark
+    low = re.sub(r"\b(holes?|bores?|openings?)\s+(?:that\s+is\s+|which\s+is\s+)?(?:of|where|belonging\s+to|meant\s+for|made\s+for|"
+                 r"intended\s+for|sized\s+for|that\s+takes|that\s+holds|which\s+takes)\s+the\b", r"\1 for the", low)
     return re.findall(r"[a-z0-9]+(?:'s)?", low)
 
 
@@ -224,7 +230,7 @@ def parse_instruction(text):
     """Ordered clauses of an instruction (see the module docstring)."""
     toks = _tokens(normalise(text))
     clauses, pending, refs = [], [], []
-    last_kind, washer_under, ref_size = None, False, None
+    last_kind, washer_under, ref_size, ref_rank = None, False, None, None
     boundary, pending_seat, last_seat_at = 0, None, -1
     seat_spans = []                                    # (clause indices, token index of the seat word)
     for i, t in enumerate(toks):
@@ -282,7 +288,9 @@ def parse_instruction(text):
                     clauses[-1]["ref"] = clauses[-1]["ref"] + ["washer"]
                 refs.append(kind)
                 if kind == "bolt":
-                    ref_size = _quals(toks[max(boundary, i - 4):i], kind)["size"] or ref_size
+                    rq = _quals(toks[max(boundary, i - 4):i], kind)
+                    ref_size = rq["size"] or ref_size
+                    ref_rank = rq["rank"] or ref_rank
                 boundary = i + 1
                 continue
             words = toks[max(boundary, i - 7):i]
@@ -360,7 +368,7 @@ def parse_instruction(text):
                 seat_spans.append((idx, i))
                 pending, refs = [], []
             elif not clauses and pending_seat is None:
-                pending_seat = (seat, i, each_seat)     # the seat is named before the part
+                pending_seat = (seat, i, each_seat, seat_size)     # the seat is named before the part
             last_seat_at = i
             boundary = i + 1
     if pending:
@@ -368,6 +376,10 @@ def parse_instruction(text):
             for m in pending:
                 m["seat"] = pending_seat[0]
                 m["all"] = bool(m["all"] or pending_seat[2])     # "fill each pocket with the nut that fits"
+                if m["kind"] == "washer" and pending_seat[0] == "hole":
+                    m["over"] = True
+                    if pending_seat[3]:
+                        m["seat_size"] = pending_seat[3]         # "cover the M16 hole with the washer"
                 clauses.append(m)
             seat_spans.append(([len(clauses) - k - 1 for k in range(len(pending))], pending_seat[1]))
         elif refs and all(m["kind"] == "washer" for m in pending) and "bolt" in refs:
@@ -443,6 +455,9 @@ def parse_instruction(text):
     for c in out:
         if c["kind"] == "washer" and c["seat"] == "hole" and not c.get("seat_size") and ref_size:
             c["seat_size"] = ref_size                   # "over the hole that matches the M30 bolt"
+        elif c["kind"] == "washer" and c["seat"] == "hole" and not c.get("seat_size") and ref_rank:
+            c["seat_size"] = HOLE_RANK[ref_rank]        # "over the hole for the biggest bolt": of the kit's three,
+            c["seat_bolt"] = ref_rank                   # or of the bolts on the table (the planner looks)
     if washer_under:
         for c in out:
             if c["kind"] == "bolt" and c["seat"] == "hole" and "washer" not in c["ref"]:
@@ -462,6 +477,31 @@ def parse_instruction(text):
             out.insert(n, {"kind": "washer", "seat": "hole", "rank": None, "size": None, "near": None, "all": False,
                            "other": False, "standing": False, "over": True, "ref": ["bolt"]})
             break
+    # A washer and a bolt, no seat word anywhere, and words that put the one around the other ("slide the
+    # washer down the shank of the standing bolt until it rests on the head", "place the washer so the
+    # standing bolt passes through it", "the bolt stands on its head; slide the washer over its shank"):
+    # the washer goes onto the bolt; the bolt is a landmark, not a goal.
+    no_seat = not any(t in SEATS or t in ("fixture", "block", "bore", "bores") for t in toks)
+    kinds = [(i, KINDS.get(t[:-2] if t.endswith("'s") else t)) for i, t in enumerate(toks)]
+    iw = [i for i, k in kinds if k == "washer"]
+    ib = [i for i, k in kinds if k == "bolt"]
+    if no_seat and iw and ib and len(out) == 2 and {c["kind"] for c in out} == {"washer", "bolt"} \
+            and all(c.get("fallback") for c in out):
+        if ib[0] < iw[0]:                               # the bolt is described first, then the washer is moved
+            fits = bool({"over", "onto", "around", "shank", "on", "down", "atop"} & set(toks[iw[0] + 1:]))
+        else:
+            cue = {"shank", "through", "around", "onto", "over", "standing", "upright", "stands", "rests", "down",
+                   "atop", "vertical", "vertically", "erect", "on", "round"}
+            fits = bool(cue & set(toks)) and not {"and", "then", "qsep", "plus"} & set(toks[iw[0] + 1:ib[0]])
+        if fits:
+            w = next(c for c in out if c["kind"] == "washer")
+            w.update(seat="on_bolt", ref=["bolt"], standing=False, over=False)
+            w.pop("fallback", None)
+            out = [w]
+    elif no_seat and iw and not ib and len(out) == 1 and out[0]["kind"] == "washer" and out[0].get("fallback") \
+            and {"shank", "shaft", "stud", "threads"} & set(toks):
+        out[0].update(seat="on_bolt", ref=["bolt"])     # "slide the washer onto the shank"
+        out[0].pop("fallback", None)
     return out
 
 

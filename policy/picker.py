@@ -239,6 +239,11 @@ class Planner:
             base = dict(info, clause=clauses.index(c))
             if c.get("seat_size"):
                 base["seat_size"] = c["seat_size"]
+                if c.get("seat_bolt"):                  # "the hole for the biggest bolt": of the bolts on the table
+                    bolts = sorted((p for p in free if _is_bolt(p) and not p.get("lean")), key=_bolt_size)
+                    if len(bolts) >= (3 if c["seat_bolt"] == "mid" else 2):
+                        pick = bolts[{"min": 0, "max": -1, "mid": len(bolts) // 2}[c["seat_bolt"]]]
+                        base["seat_size"] = _size_class(pick, "bolt")
             for k in COUNTERS:                          # the skills count their tries on the planner: per clause
                 setattr(self, k, c["count"].get(k, 0))
             if c["skill"] == "tray":

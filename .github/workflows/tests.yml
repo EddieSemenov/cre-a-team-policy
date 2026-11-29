@@ -18,3 +18,5 @@ jobs:
         run: python tests/test_parse_stress.py
       - name: Parts named without a seat word
         run: python tests/test_parse_elliptical.py
+      - name: Parser, the two washer goals
+        run: python tests/test_parse_washer_goals.py
