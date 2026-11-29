@@ -53,6 +53,7 @@ class PickerPolicy(Policy):
         if self.plan is None:
             t = time.time()
             try:
+                self.planner.look_q = (obs.get("proprio") or {}).get("joint_pos")   # where the arm really is at this look
                 plan, info = self.planner.plan(_rgb(obs["images"]["wrist"]), obs.get("instruction", ""))
             except Exception as exc:  # never crash the repetition
                 plan, info = None, {"error": repr(exc)}
