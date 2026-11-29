@@ -195,3 +195,69 @@ def moved_parts(start_right, goal_right, cam, points, radius=0.012):
         ok = (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
         out[i] = float(diff[uv[ok, 1], uv[ok, 0]].mean()) if ok.mean() > 0.7 else None
     return out
+
+
+# ---------------------------------------------------------------- where parts end, from the right camera
+# Start picture against goal picture (910 scenes with truth): a pocket that fills is called right 2,730 of
+# 2,730 times and is never out of view, a hole 2,727 of 2,730, the ground round a bolt a washer lands on
+# 822 of 824. The tray is hidden by the block and is not read.
+SIDE_FILLED = 4.0      # grey levels of difference at a seat above which a part ends there
+SIDE_EMPTY = 1.5       # and under which the seat ends as it started
+SIDE_AROUND = 6.0      # the same for the ring of table round a standing bolt (a washer lands on its head)
+
+
+def _diff(a_rgb, b_rgb):
+    a = cv2.GaussianBlur(cv2.cvtColor(a_rgb, cv2.COLOR_RGB2GRAY), (3, 3), 0).astype(np.int16)
+    b = cv2.GaussianBlur(cv2.cvtColor(b_rgb, cv2.COLOR_RGB2GRAY), (3, 3), 0).astype(np.int16)
+    return np.abs(a - b)
+
+
+def _region(diff, cam, pts):
+    uv = np.round(P.project(cam[0], cam[1], RIGHT_FOVY, np.array(pts))).astype(int)
+    h, w = diff.shape
+    ok = (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
+    return float(diff[uv[ok, 1], uv[ok, 0]].mean()) if ok.mean() > 0.7 else None
+
+
+def _ring(c, r0, r1, z, k=4, m=20):
+    return [np.r_[np.asarray(c, float) + r * np.array([math.cos(a), math.sin(a)]), z] for r in np.linspace(r0, r1, k)
+            for a in np.linspace(0, 2 * math.pi, m, endpoint=False)]
+
+
+def side_seats(start_right, goal_right, cam, fxy, fyaw):
+    """{seat: difference between the start and the goal picture there, or None out of view} for the three
+    holes and the three hex pockets. A hole counts what sits on it: a bolt head, or a washer lying round it."""
+    diff = _diff(start_right, goal_right)
+    c, s = math.cos(fyaw), math.sin(fyaw)
+    R = np.array([[c, -s], [s, c]])
+    out = {}
+    for seat, (loc, r0, r1, z) in SEATS.items():
+        w = fxy + R @ np.array(loc)
+        v = _region(diff, cam, _ring(w, r0, r1, z))
+        if seat.startswith("bore"):
+            ring = _region(diff, cam, _ring(w, 0.021, 0.028, BLOCK_TOP + 0.003))
+            v = ring if v is None else (v if ring is None else max(v, ring))
+        out[seat] = v
+    return out
+
+
+def side_around(start_right, goal_right, cam, points):
+    """{index: difference on the ring of table round each point}: high where a washer ends up round a bolt
+    that stands there."""
+    diff = _diff(start_right, goal_right)
+    return {i: _region(diff, cam, _ring(np.asarray(pt, float)[:2], 0.017, 0.028, 0.020)) for i, pt in enumerate(points)}
+
+
+def seen_parts(start_right, cam, points, radius=0.012):
+    """{index: share of the pixels round each table point that look like a kit part (bright, colourless)
+    in the start picture, or None out of view}. A part hidden behind the block shows the block there."""
+    g = _grey(start_right)
+    h, w = g.shape
+    out = {}
+    for i, pt in enumerate(points):
+        ring = [np.asarray(pt, float) + np.array([radius * r * math.cos(t), radius * r * math.sin(t), 0.0])
+                for r in (0.0, 0.5, 1.0) for t in np.linspace(0, 2 * math.pi, 8, endpoint=False)]
+        uv = np.round(P.project(cam[0], cam[1], RIGHT_FOVY, np.array(ring))).astype(int)
+        ok = (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
+        out[i] = float(g[uv[ok, 1], uv[ok, 0]].mean()) if ok.mean() > 0.7 else None
+    return out

@@ -17,6 +17,7 @@ import numpy as np
 
 from .kin import Arm
 from . import perception as P
+from . import goalview as G
 from .parse import parse_instruction, clause_skill, normalise as _normalise_text
 
 HERE = Path(__file__).resolve().parent
@@ -89,6 +90,12 @@ class Planner:
         self.clauses = None      # the instruction as ordered clauses, each with its own state (see plan)
         self.clause_text = None
         self.pending = None      # the pick-and-place now running: which clause, what it took, was it held
+        self.start_right = None  # the right camera at step 0, now, and its goal picture (set by the policy)
+        self.right_rgb = None
+        self.goal_right = None
+        self.right_cam = None    # its pose this episode, fitted once on the fixture
+        self.side = None         # {seat: how much the goal picture differs from the start there}
+        self.side_parts = None   # [(xy, leaves, difference)] of the parts at the first look
 
     def look_chunk(self):
         qs = _interp(HOME_Q, LOOK_Q, 0.01)
@@ -226,12 +233,15 @@ class Planner:
                  int(on_fixture(p))) for p in parts]
         ctx = {"parts": parts, "free": free, "tray": tray, "single": len(todo) == 1, "low": low,
                "kinds": {c["kind"] for c in clauses}}
+        self._read_side(parts, fxy, fyaw)
         self._settle_pending(clauses, ctx)
         last, skips = info, []
         for c in todo:
             if c["placed"]:
                 continue
             target, why = self._choose(c, clauses, ctx)
+            if target is not None:
+                target, why = self._seat_check(c, target, clauses, ctx)
             if target is None:
                 skips.append(why)
                 last = dict(info, skip=why)
@@ -364,6 +374,214 @@ class Planner:
             c["placed"] = True
 
     def _choose(self, c, clauses, ctx):
+        """The part a clause means: by its words (_choose_plain), checked against the goal picture of the right
+        camera. A part that is gone from its place in that picture is a goal part, one that is still there is
+        a decoy or clutter, whatever either looks like. When the words chose a part that stays, or refused, and
+        exactly one part the clause can mean leaves, that one is taken. The clause is refused only when both
+        are sure and disagree: the words chose a large part that the picture shows staying, and nothing else
+        of its kind leaves."""
+        pick, why = self._choose_plain(c, clauses, ctx)
+        if self.side is None or c["mem"] is not None or c["all"] or (pick is None and "out of tries" in why):
+            return pick, why
+        if pick is not None and pick.get("leaves") is True:
+            return pick, why
+        cands = self._cands(c, ctx)
+        gone = [p for p in cands if p.get("leaves") is True]
+        if not gone:
+            # no part that looks like the clause's kind leaves. If the parts that do leave are exactly one per
+            # clause still to do, the one no other clause can mean is this clause's part (a bolt in a dim
+            # corner that reads as a stub, a part broken into two blobs).
+            others = [d for d in clauses if d is not c and d["skill"] and not d["placed"]]
+            taken = {id(p) for d in others for p in self._cands(d, ctx)}
+            leaving = [p for p in ctx["free"] if p.get("leaves") is True and not p.get("lean")]
+            rest = [p for p in leaving if id(p) not in taken]
+            if len(rest) == 1 and len(leaving) == len(others) + 1 and c["skill"] in ("tray", "standing_tray"):
+                gone = rest
+        if len(gone) == 1 and gone[0] is not pick and (pick is None or pick.get("leaves") is False):
+            print(f"[picker] goal check: the part that leaves in the goal picture is taken "
+                  f"({'the words chose one that stays' if pick is not None else why})", flush=True)
+            return gone[0], ""
+        if pick is not None and pick.get("leaves") is False and not pick.get("lean"):
+            # The words chose a part that is seen staying where it is. Small flat parts cannot be told nut from
+            # washer, so the one part of the same build (flat, or bolt) that does leave is the one meant; with
+            # none or several, the part is left alone: a decoy in a seat or the tray zeroes the episode.
+            used = [d["mem"] for d in clauses if d is not c and d["mem"] is not None]
+            alt = [p for p in ctx["free"] if p.get("leaves") is True and not p.get("lean") and _is_bolt(p) == _is_bolt(pick)
+                   and not any(_same_part(_size_key(p, c), p, m, c) for m in used)]
+            if len(alt) == 1 and c["skill"] in ("tray", "standing_tray"):
+                print("[picker] goal check: the words chose a part that stays; the one part like it that leaves is taken", flush=True)
+                return alt[0], ""
+            return None, "the part the words mean stays where it is in the goal picture"
+        return pick, why
+
+    def _read_side(self, parts, fxy, fyaw):
+        """The right camera's goal picture against its picture now: p["leaves"] is True for a part that is gone
+        from its place at the end (a goal part), False for one still there, None when it cannot be told. Once
+        per episode its start picture against the goal picture gives self.side, which seats fill."""
+        for p in parts:
+            p["leaves"] = None
+        try:
+            if self.start_right is None or self.goal_right is None:
+                return
+            if self.right_cam is None:
+                self.right_cam = G.fit_right_camera(self.start_right, fxy, fyaw)
+                if self.right_cam[2] >= RIGHT_FIT_MIN:
+                    self.side = G.side_seats(self.start_right, self.goal_right, self.right_cam, fxy, fyaw)
+                    if any(v is None for v in self.side.values()):
+                        self.side = None
+                print(f"[picker] goal picture: camera fit {self.right_cam[2]:.2f}, seats "
+                      f"{ {k: round(v, 1) for k, v in (self.side or {}).items()} }", flush=True)
+            if self.side is None:
+                return
+            real = [p for p in parts if len(p.get("uv", ())) > 0]
+            if self.side_parts is None:
+                # First look: nothing has been moved, so the start picture (arm at home, as in the goal
+                # picture) shows every part where the wrist camera now sees it. A long outline is tested at
+                # its middle and near both ends: a bolt on its head is smeared away from its foot.
+                marks = []
+                for p in real:
+                    ax = p["axis"] / max(float(np.linalg.norm(p["axis"])), 1e-9)
+                    half = max(0.0, 0.5 * p["length"] - 0.015)
+                    pts = [np.r_[p["xy"] + k * half * ax, 0.010] for k in ((-1.0, 0.0, 1.0) if half > 0.008 else (0.0,))]
+                    sc = G.moved_parts(self.start_right, self.goal_right, self.right_cam, pts)
+                    seen = G.seen_parts(self.start_right, self.right_cam, pts)
+                    vals = [v for v in sc.values() if v is not None]
+                    if not vals:
+                        marks.append((np.array(p["xy"], float), None, None)); continue
+                    moved = max(vals)
+                    big = max(p["length"], p["width"]) >= SMALL_PART
+                    shown = max([v for v in seen.values() if v is not None] or [0.0]) >= SEEN_MIN
+                    # "stays" needs proof: the part is big enough to show and is seen in the start picture
+                    leaves = True if moved >= MOVED_MIN else (False if moved < STAYS_MAX and big and shown else None)
+                    marks.append((np.array(p["xy"], float), leaves, round(float(moved), 1)))
+                self.side_parts = marks
+            for p in real:      # later looks: a part still where it lay keeps its mark; one that moved has none
+                d = [float(np.linalg.norm(p["xy"] - m[0])) for m in self.side_parts]
+                if d and min(d) < 0.025:
+                    _, p["leaves"], p["moved"] = self.side_parts[int(np.argmin(d))]
+        except Exception as exc:
+            print(f"[picker] goal picture not read: {exc!r}", flush=True)
+            self.side = None
+
+    def _tall(self, p, cp, cR):
+        """How much the goal picture of the right camera differs from its start picture 105 mm above the near
+        end of a bolt's outline, or None when that cannot be read. A bolt that leaves and stands on its head
+        (M24, M30) is there in the start picture and gone in the goal picture: 16 / 43 / 76 grey levels (10th,
+        50th, 90th percentile of 35 standing M30); a lying bolt reaches no higher than 46 mm: 0.0 / 0.0 / 0.1
+        (262 lying bolts). Only for a part the goal picture shows leaving, at the first look."""
+        try:
+            if self.side is None or p.get("leaves") is not True or len(p.get("uv", ())) < 12:
+                return None
+            P2 = P.to_plane(cp, cR, self.arm.cam_fovy, p["uv"], 0.012)[:, :2]
+            c = P2.mean(0)
+            u = c - cp[:2]
+            u = u / max(float(np.linalg.norm(u)), 1e-9)
+            base = c + u * (float(np.percentile((P2 - c) @ u, 2)) + 0.018)
+            pts = [np.r_[base + np.array([dx, dy]), 0.105] for dx in (-0.005, 0.0, 0.005) for dy in (-0.005, 0.0, 0.005)]
+            return G._region(G._diff(self.start_right, self.goal_right), self.right_cam, pts)
+        except Exception:
+            return None
+
+    def _seat_check(self, c, target, clauses, ctx):
+        """The seat a clause is about to fill, checked against the goal picture (self.side). Returns
+        (target, "") to go on, possibly with another part, another seat or another skill set on the clause, or
+        (None, why) to leave the part alone. The picture is trusted for which seat: a part is never put into a
+        seat that the picture shows unchanged."""
+        side = self.side
+        if side is None or target.get("lean"):
+            return target, ""
+        skill = c["skill"]
+        done = {d.get("seat_id") for d in clauses if d["placed"] and d is not c}
+        fills = lambda pre: [k[len(pre):] for k, v in side.items() if k.startswith(pre) and v >= G.SIDE_FILLED and k not in done]
+        nothing = all(v < G.SIDE_EMPTY for v in side.values())
+        leaves = target.get("leaves") is True
+        say = lambda msg: print(f"[picker] goal check: {msg}", flush=True)
+        if skill in ("nut_pocket", "bolt_hole"):
+            kind, pre = ("nut", "hex_") if skill == "nut_pocket" else ("bolt", "bore_")
+            if kind == "nut" and not _is_flat_nut(target):
+                return target, ""                       # a nut on its edge is sized after it is laid flat
+            size = _size_class(target, kind)
+            v = side.get(pre + size)
+            if v is None or v >= G.SIDE_EMPTY:
+                c["seat_id"] = pre + size
+                return target, ""
+            want = fills(pre)
+            alone = len([p for p in self._cands(c, ctx) if not p.get("lean")]) == 1 and target.get("leaves") is None
+            if len(want) == 1 and (leaves or alone):    # the part that leaves (or the only one of its kind, when
+                                                        # it cannot be seen leaving) is the goal part: size misread
+                say(f"this {kind} reads {size} but leaves, and only the {want[0]} seat fills: it is the {want[0]} {kind}")
+                target["kind"], target["size"] = kind, want[0]
+                c["seat_id"] = pre + want[0]
+                return target, ""
+            fit = [p for p in self._cands(c, ctx) if p is not target and not p.get("lean")
+                   and (kind != "nut" or _is_flat_nut(p)) and _size_class(p, kind) in want]
+            other = [p for p in fit if p.get("leaves") is True] or \
+                    ([p for p in fit if p.get("leaves") is None] if not leaves else [])
+            if len(other) == 1:
+                say(f"the {size} seat stays empty in the goal picture; taking the {kind} that fits {_size_class(other[0], kind)}")
+                c["seat_id"] = pre + _size_class(other[0], kind)
+                return other[0], ""
+            if nothing and ctx["single"] and leaves:
+                say(f"no seat on the fixture fills in the goal picture: the {kind} goes to the tray")
+                c["skill"], c["seat"] = "tray", "tray"
+                return target, ""
+            return None, f"{kind}: its seat stays empty in the goal picture"
+        if skill == "washer_hole":
+            holes = fills("bore_")
+            named = c.get("seat_size")
+            if named and side.get("bore_" + named, 0.0) >= G.SIDE_EMPTY:
+                c["seat_id"] = "washer_" + named
+                return target, ""
+            if not named and len(holes) != 1 and not nothing:
+                return target, ""                       # as before: the hole its size lies over
+            if len(holes) == 1:
+                if named != holes[0]:
+                    say(f"washer: the {holes[0]} hole is the one covered in the goal picture (the words gave {named})")
+                c["seat_size"] = holes[0]
+                c.pop("seat_bolt", None)
+                c["seat_id"] = "washer_" + holes[0]
+                return target, ""
+            if nothing and ctx["single"] and leaves:
+                on = self._bolt_under_washer(ctx)
+                say("washer: no hole is covered in the goal picture: " + ("it goes onto the standing bolt" if on else "it goes to the tray"))
+                c["skill"], c["seat"] = ("washer_on_bolt", "on_bolt") if on else ("tray", "tray")
+                return (target, "") if on is False or _task_washer(target) else (None, "washer: not the task washer")
+            return None, "washer: its hole stays empty in the goal picture"
+        if skill in ("tray", "washer_on_bolt") and ctx["single"] and leaves:
+            holes, pockets = fills("bore_"), fills("hex_")
+            washer = c["kind"] == "washer" or (c["kind"] is None and _task_washer(target))
+            if washer and len(holes) == 1 and not pockets:
+                say(f"washer: the {holes[0]} hole is covered in the goal picture: it goes over that hole")
+                c["skill"], c["seat"], c["seat_size"], c["over"] = "washer_hole", "hole", holes[0], True
+                c["seat_id"] = "washer_" + holes[0]
+                return target, ""
+            if washer and skill == "tray" and nothing and _task_washer(target) and self._bolt_under_washer(ctx):
+                say("washer: the goal picture shows it round a standing bolt")
+                c["skill"], c["seat"] = "washer_on_bolt", "on_bolt"
+                return target, ""
+            if skill == "tray" and not washer and len(holes) + len(pockets) == 1:
+                if pockets and c["kind"] in ("nut", None) and not _is_bolt(target) and _is_flat_nut(target):
+                    say(f"the {pockets[0]} pocket fills in the goal picture: the nut goes there, not to the tray")
+                    target["kind"], target["size"] = "nut", pockets[0]
+                    c["skill"], c["seat"], c["seat_id"] = "nut_pocket", "pocket", "hex_" + pockets[0]
+                elif holes and c["kind"] in ("bolt", None) and _is_bolt(target):
+                    say(f"the {holes[0]} hole fills in the goal picture: the bolt goes there, not to the tray")
+                    target["kind"], target["size"] = "bolt", holes[0]
+                    c["skill"], c["seat"], c["seat_id"] = "bolt_hole", "hole", "bore_" + holes[0]
+        return target, ""
+
+    def _bolt_under_washer(self, ctx):
+        """Does the goal picture show something new round a part that stands on the table (a washer on a
+        standing bolt's head)?"""
+        try:
+            pts = [p for p in ctx["free"] if len(p.get("uv", ())) >= 12 and not _task_washer(p) and not _is_flat_nut(p)
+                   and p["length"] * max(p["width"], 0.005) > SPECK]
+            sc = G.side_around(self.start_right, self.goal_right, self.right_cam, [p["xy"] for p in pts])
+            return any(v is not None and v >= G.SIDE_AROUND for v in sc.values())
+        except Exception:
+            return False
+
+    def _choose_plain(self, c, clauses, ctx):
         """The part a clause means (_choose_words). A single tray clause for a nut or a washer never ends in
         a refusal: when its words cannot be matched to what is seen (a size that reads one class off, a rank
         word with one part out of sight) it falls back on the plain rule of the versions before the clause
@@ -474,6 +692,13 @@ class Planner:
             pose = "lying" if L >= 0.108 else ("standing" if L >= 0.083 else "leaning")
             if pose == "standing" and _lies_flat(part, cp, cR, arm.cam_fovy):
                 pose = "lying"                    # an M24 on its side, not an M30 on its head
+            tall = self._tall(part, cp, cR)
+            if tall is not None:                  # the side camera saw how high the bolt reaches
+                info["tall"] = round(tall, 1)
+                if tall >= TALL_MIN:
+                    pose = "standing"             # an M24 or M30 on its head, however long or short its smear
+                elif tall < TALL_NOT and pose == "standing":
+                    pose = "lying"                # 83-108 mm long and flat on the table: an M24 on its side
             if part.get("pose") in ("lying", "standing", "leaning"):
                 pose = part["pose"]
         if pose in ("standing", "leaning"):
@@ -1172,6 +1397,13 @@ def _task_washer(p):
 
 
 HEAD_AF = {"m16": 0.024, "m24": 0.036, "m30": 0.046}
+RIGHT_FIT_MIN = 0.75     # overlap of the fitted fixture outline with the cyan seen, under which the goal picture is not used
+MOVED_MIN = 6.0          # grey levels between the right view now and its goal view at a part: it leaves the table
+STAYS_MAX = 2.0          # under this it stays where it is
+SURE_STAYS_SIZE = 0.045  # only a part at least this long is refused for staying (small ones barely show)
+TALL_MIN, TALL_NOT = 8.0, 2.0   # side-camera difference 105 mm above a bolt's foot: standing above, lying below
+SMALL_PART = 0.030       # under this size a part that leaves can read as staying: never called "stays"
+SEEN_MIN = 0.3           # share of part-coloured pixels at a part's place in the start picture to call it seen
 # What is left of the tip-face estimate of a standing bolt's axis after the flat-part offset, by size (58 look
 # scenes with truth; 0.9-1.0 mm median left after it, 2.2 mm at worst for the M30)
 TIP_BIAS = {"m16": np.array([0.0009, 0.0023]), "m24": np.array([0.0015, 0.0034]), "m30": np.array([0.0026, 0.0042])}
@@ -1382,7 +1614,7 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     grasp_z = 0.130
     release_z = BLOCK_TOP + 0.004 + grasp_z      # washer bottom just above the block top
     look_p, look_R = arm.tip(LOOK_Q)
-    info.update(mode="washer_hole", washer=(xy.round(3).tolist(), round(od, 3)), size=size, bore=bore.round(3).tolist())
+    info.update(mode="washer_hole", washer=(xy.round(3).tolist(), round(od, 3)), size=size, bore=bore.round(3).tolist(), hole=hole)
     wps = [
         (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
         (np.r_[xy, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
