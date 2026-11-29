@@ -327,7 +327,15 @@ class Planner:
                 out = list(pool)
             return out
         if c["skill"] == "standing_tray":
-            return [p for p in free if _is_bolt(p) or (not p.get("kind") and p["length"] > 0.05)]
+            out = [p for p in free if _is_bolt(p) or (not p.get("kind") and p["length"] > 0.05)]
+            if not out and ctx["single"]:
+                # a short bolt on its head is a stub from above (20-55 mm): with one goal in the task, the
+                # largest thing that is no flat nut or washer is the bolt
+                stubs = [p for p in free if not p.get("kind") and not p.get("lean") and not _is_flat_nut(p)
+                         and not _task_washer(p) and _guess_kind(p) != "washer" and len(p.get("uv", ())) >= 12
+                         and p["length"] * max(p["width"], 0.005) > SPECK]
+                out = sorted(stubs, key=lambda p: -p["length"] * max(p["width"], 0.005))[:1]
+            return out
         if c["skill"] == "washer_on_bolt":
             return [p for p in free if _task_washer(p)]
         if c["skill"] == "nut_pocket":
@@ -348,6 +356,12 @@ class Planner:
         now one part fewer of its kind on the table, the clause is placed. If it came up but is still on the
         table somewhere (dropped), only that same part may be taken again: never its neighbour."""
         pend, self.pending = getattr(self, "pending", None), None
+        if pend is not None and pend["held"] is False and pend["clause"] < len(clauses) \
+                and clauses[pend["clause"]]["skill"] == "standing_tray":
+            # the fingers came up empty on a bolt meant to stand in the tray: it was read lying when it stands,
+            # or the other way round; the next try takes the other reading
+            cnt = clauses[pend["clause"]]["count"]
+            cnt["stand_flip"] = cnt.get("stand_flip", 0) + 1
         if pend is None or pend["held"] is False or pend["clause"] >= len(clauses):
             return
         c = clauses[pend["clause"]]
@@ -745,7 +759,7 @@ def _edge_af(p):
     return max(p["length"] / 1.08, 1.4 * p["width"])
 
 
-COUNTERS = ("nut_tries", "hole_tries", "hole_knocks", "washer_tries", "stand_tries", "lean_tries")
+COUNTERS = ("nut_tries", "hole_tries", "hole_knocks", "washer_tries", "stand_tries", "lean_tries", "stand_flip")
 TRAY_TRIES = 4           # per tray clause, when another clause is still waiting
 STAYED = 0.020           # a part within this of where it lay at the last pick has not been moved (m)
 SPECK = 0.00015          # outline area (m2) under which an unlabelled blob is not a part (an M12 nut is 0.0003)
@@ -1398,6 +1412,47 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     return self._execute(wps, info)
 
 
+def _plan_stand_carry(self, bolt, parts, tray, Rf, info):
+    """A bolt that stands on its head, for a place standing in the tray: gripped straight down on the shank
+    just above the head, lifted, carried upright and set down on its head with the head 8 mm above the tray
+    floor; the fingers open just past the shank and rise straight up."""
+    arm = self.arm
+    near = [p for p in parts if p is not bolt and not p.get("kind") and not p.get("lean") and len(p.get("uv", ())) >= 12
+            and max(p["length"], p["width"]) < 0.07 and np.linalg.norm(p["xy"] - bolt["xy"]) < 0.13]
+    if len(bolt.get("uv", ())) < 12:
+        return None, info
+    size, foot, gap = min((_standing_axis(arm, g) for g in [[bolt]] + [[bolt, p] for p in near]), key=lambda r: r[2])
+    length, head_h, d, _ = BOLTS[size]
+    depth = 0.138 - (0.024 / 0.067) * (d / 2)        # TCP to the pad tips when closed on this shank
+    gz = head_h + 0.006 + depth                      # pad tips 6 mm above the head
+    rel_z = 0.004 + 0.008 + gz                       # the same grip with the head 8 mm above the tray floor
+    _, Rl = arm.tip(LOOK_Q)
+    cur = math.atan2(Rl[1, 1], Rl[0, 1])
+    Rg = _down(cur)
+    fyaw = math.atan2(Rf[1, 0], Rf[0, 0])
+    Rd = _down(cur + ((fyaw - cur + math.pi / 2) % math.pi - math.pi / 2))
+    release = float(np.clip((d + 0.020 + 0.018) / 0.153, 0.3, 0.6))
+    look_p, look_R = arm.tip(LOOK_Q)
+    info.update(mode="bolt_standing_tray", bolt=(foot.round(3).tolist(), round(bolt["length"], 3)), size=size,
+                tray=tray.round(3).tolist(), upright=True, head_tip_gap=round(float(gap), 4))
+    wps = [
+        (np.r_[foot, HOVER], Rg, OPEN, MAX_D, 0),
+        (np.r_[foot, gz + 0.05], Rg, OPEN, MAX_D, 0),
+        (np.r_[foot, gz], Rg, OPEN, SLOW_D, 2),
+        (np.r_[foot, gz], Rg, CLOSED, SLOW_D, 14),
+        (np.r_[foot, gz + 0.05], Rg, CLOSED, SLOW_D, 0),
+        (np.r_[foot, 0.36], Rg, CLOSED, SLOW_D * 1.5, 0),
+        (np.r_[tray, 0.36], Rd, CLOSED, MAX_D, 2),
+        (np.r_[tray, rel_z + 0.04], Rd, CLOSED, SLOW_D * 1.5, 2),
+        (np.r_[tray, rel_z], Rd, CLOSED, SLOW_D * 0.6, 6),
+        (np.r_[tray, rel_z], Rd, release, SLOW_D * 0.5, 14),
+        (np.r_[tray, rel_z + 0.10], Rd, release, SLOW_D, 0),
+        (np.r_[tray, 0.36], Rd, OPEN, MAX_D, 0),
+        (look_p, look_R, OPEN, MAX_D, 0),
+    ]
+    return self._execute(wps, info)
+
+
 def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None):
     """Pick a lying bolt near its tip, turn it head-down and stand it on its head in the tray."""
     arm = self.arm
@@ -1418,7 +1473,14 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None
     L = bolt["length"]
     size = _bolt_size(bolt)
     length, head_h, d, _ = BOLTS[size]
-    if (bolt["pose"] != "lying") if bolt.get("pose") else L < 0.75 * (length + head_h):
+    not_lying = (bolt["pose"] != "lying") if bolt.get("pose") else L < 0.75 * (length + head_h)
+    if getattr(self, "stand_flip", 0) % 2 == 1:
+        not_lying = not not_lying             # the last grasp came up empty: take the other reading
+    if not_lying:
+        # a bolt that already stands on its head is carried as it stands and set down on its head in the tray
+        plan, out = _plan_stand_carry(self, bolt, parts, tray, Rf, dict(info))
+        if plan is not None:
+            return plan, out
         info["skip"] = "bolt not lying flat"
         return self._plan_knock(bolt, info)
     head, tip = _head_end(arm, bolt, d / 2)
