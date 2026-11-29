@@ -66,7 +66,44 @@ def _where(word):
     return "tray" if word.startswith(("tray", "fixture", "block")) else "robot"
 
 
+_ADJ = (r"(?:(?:the|that|this|any|all|both|every|each|other|remaining|of|two|three|m\d\d|small|large|big|long|short|"
+        r"medium|\w+[^h]er|\w+est)\s+)*")
+_SEATED = r"(?!\s+(?:in|into|inside|over|onto|on top of)\s+(?:the|its|their|a)\s+(?:\w+\s+){0,3}(?:tray|pocket|hole))"
+# "leave the nuts where they are", "do not touch the smaller nut", "without moving the nut", "not the bolt"
+_EXCL_BEFORE = re.compile(
+    r"\b(?:leave|leaving|keep|keeping|ignore|ignoring|skip|skipping|except(?: for)?|but not|and not|not|"
+    r"without (?:moving|touching|disturbing|shifting)|"
+    r"(?:do not|don't|dont|never|no need to) (?:touch|move|disturb|pick up|pick|shift|take))\s+"
+    + _ADJ + r"(?:bolt|nut|washer|one)s?\b" + _SEATED)
+# "the other one stays on the table", "the longer bolt remains where it is"
+_EXCL_AFTER = re.compile(
+    r"\b(?:the|that|both|all|every|each)\s+" + _ADJ + r"(?:bolt|nut|washer|one)s?\s+"
+    r"(?:stays?|remains?|must (?:not|stay)|should (?:not|stay)|is to stay|are to stay|is left|are left|is not|are not|can stay)\b")
+# a seat named only by what fits: "the nut where it fits", "the bolt for its size", "into its place"
+_NATURAL = re.compile(
+    r"\bwhere (?:it|they) (?:fits?|belongs?|goes|go|should (?:go|be|sit))\b|\bfor (?:its|their) (?:own )?size\b|"
+    r"\bin(?:to)? (?:its|their) (?:own |proper |right )?(?:place|seat|spot|slot)s?\b|\bto (?:its|their) (?:place|seat)s?\b|"
+    r"\bwhere (?:it|they) (?:is|are) meant to (?:go|be)\b")
+
+
+def _reorder(low):
+    """Put the part that must go first first: "before you put the bolt in its hole, place the nut in its
+    pocket" and "insert the bolt after seating the nut" both mean the nut first."""
+    kind = r"\b(?:bolt|nut|washer)s?\b"
+    m = re.match(r"^\s*before\s+(.*?),\s*(.+)$", low)
+    if m and re.search(kind, m.group(1)) and re.search(kind, m.group(2)):
+        return m.group(2).rstrip(". ") + " then " + m.group(1)
+    m = re.match(r"^(.+?)[\s,]+after\s+(?!that\b|this\b|which\b)(.+)$", low)
+    if m and re.search(kind, m.group(1)) and re.search(kind, m.group(2)):
+        return m.group(2).rstrip(". ") + " then " + m.group(1)
+    return low
+
+
 def _tokens(low):
+    low = _reorder(low)
+    low = _EXCL_BEFORE.sub(" qexcl ", low)
+    low = _EXCL_AFTER.sub(" qexcl ", low)
+    low = _NATURAL.sub(" qnatural ", low)
     low = _NEAR.sub(lambda m: f" qnear{_where(m.group(1))}min ", low)
     low = _FAR.sub(lambda m: f" qnear{_where(m.group(1))}max ", low)
     low = low.replace("on its head", "upright").replace("head down", "upright").replace("head-down", "upright")
@@ -99,12 +136,15 @@ def parse_instruction(text):
     """Ordered clauses of an instruction (see the module docstring)."""
     toks = _tokens(normalise(text))
     clauses, pending, refs = [], [], []
+    last_kind = None
     boundary, pending_seat, last_seat_at = 0, None, -1
     seat_spans = []                                    # (clause indices, token index of the seat word)
     for i, t in enumerate(toks):
         base = t[:-2] if t.endswith("'s") else t
+        if base in ("one", "ones") and last_kind and i > 0 and (toks[i - 1] in RANK_OF or toks[i - 1] in ("other", "remaining")):
+            base = last_kind                            # "... and the smaller one in the tray"
         if base in KINDS:
-            kind = KINDS[base]
+            kind = last_kind = KINDS[base]
             j = i - 1
             while j >= 0:
                 if toks[j] in SKIP_BACK or _SIZE.match(toks[j]):
@@ -137,10 +177,22 @@ def parse_instruction(text):
                 if w.startswith("qnear"):
                     near = ("tray" if "tray" in w else "robot", w[-3:])
             # "the bolts", "both nuts": every part of that kind; "the smaller of the two bolts": one of them
-            every = base.endswith("s") and q["rank"] is None and near is None and q["size"] is None
+            every = (base.endswith("s") or any(w in ("every", "each", "all") for w in words[-3:])) \
+                and q["rank"] is None and near is None and q["size"] is None
             pending.append({"kind": kind, "seat": None, "rank": q["rank"], "size": q["size"], "near": near,
                             "all": bool(every), "other": q["other"], "standing": False, "over": False, "ref": [],
                             "_at": i})
+            boundary = i + 1
+        elif base == "qnatural":
+            if pending:                                 # "the nut where it fits": the seat its kind has on the fixture
+                idx = []
+                for m in pending:
+                    m["seat"] = {"bolt": "hole", "nut": "pocket", "washer": "hole"}[m["kind"]]
+                    m["over"], m["ref"], m["_seat_at"] = m["kind"] == "washer", list(refs), i
+                    clauses.append(m); idx.append(len(clauses) - 1)
+                seat_spans.append((idx, i))
+                pending, refs = [], []
+                last_seat_at = i
             boundary = i + 1
         elif base in SEATS:
             seat = SEATS[base]
@@ -208,6 +260,12 @@ def parse_instruction(text):
     out = []
     for c in clauses:
         c.pop("_at", None)
+        if c["kind"] is None and c["ref"]:              # "find the pocket that fits the nut and seat it"
+            fits = {"pocket": "nut", "hole": "bolt"}.get(c["seat"])
+            if fits in c["ref"]:
+                c["kind"] = fits
+            elif c["seat"] == "tray" and len(set(c["ref"])) == 1:
+                c["kind"] = c["ref"][0]
         if c["kind"] == "nut" and c["seat"] == "hole" and not c["over"]:
             c["seat"] = "pocket"                        # "the hexagonal hole"
         if c["kind"] != "washer":
