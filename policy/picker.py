@@ -470,6 +470,11 @@ class Planner:
                 return None, info
             want, part = cands[0]
         if part.get("lean"):
+            # for the tray a leaning bolt is not laid down first: it is taken where it stands and carried
+            # upright (about 200 steps instead of 500); the pull-off stays as the fallback
+            plan, out = self._plan_lean_tray(part, tray, Rf, dict(info))
+            if plan is not None:
+                return plan, out
             return self._plan_unlean(part, parts, info)
 
         xy, axis = part["xy"], part["axis"]
@@ -529,6 +534,46 @@ class Planner:
             (np.r_[tray, drop], Rd, CLOSED, SLOW_D * 1.5, 2),
             (np.r_[tray, drop], Rd, release, SLOW_D, 14),
             (np.r_[tray, max(drop + 0.11, 0.26)], Rd, OPEN, MAX_D, 0),   # fingers clear of the block before opening wide
+            (np.r_[tray, carry], Rd, OPEN, MAX_D, 0),
+            (look_p, look_R, OPEN, MAX_D, 0),
+        ]
+        return self._execute(wps, info)
+
+    def _plan_lean_tray(self, part, tray, Rf, info):
+        """A bolt leaning on the block, for the tray: gripped where it stands, with the grasp of the pull-off
+        (fingers along the face, closed on its head), lifted, drawn clear of the face, carried upright over the
+        block and let go over the tray like a bolt that was picked standing."""
+        arm = self.arm
+        size = part.get("lean_size", "m16")
+        if getattr(self, "lean_tries", 0) >= LEAN_TRIES:
+            return None, info                         # after two tries the pull-off takes over
+        self.lean_tries = getattr(self, "lean_tries", 0) + 1
+        fxy, Rb = part["fix"]
+        n, t = Rb[:, 0], Rb[:, 1]                     # out of the face, along the face
+        xy = fxy + Rb @ np.array([LEAN_FACE_X + LEAN_HEAD_OUT[size], part["lean_y"]])
+        _, Rl = arm.tip(LOOK_Q)
+        cur = math.atan2(Rl[1, 1], Rl[0, 1])
+        Rg = _down(_near_yaw(math.atan2(t[1], t[0]), cur, math.pi))
+        fyaw = math.atan2(Rf[1, 0], Rf[0, 0])
+        Rd = _down(cur + ((fyaw - cur + math.pi / 2) % math.pi - math.pi / 2))
+        release = float(np.clip((BOLTS[size][2] + 0.022 + 0.018) / 0.153, 0.3, 0.5))
+        gz, carry, drop = 0.136, 0.42, 0.20
+        clear = xy + 0.04 * n
+        look_p, look_R = arm.tip(LOOK_Q)
+        info.update(mode="tray", pose="leaning, carried upright", part=(xy.round(3).tolist(), 0.05, 0.016),
+                    lean_size=size, tray=tray.round(3).tolist())
+        wps = [
+            (np.r_[xy, HOVER], Rg, OPEN, MAX_D, 0),
+            (np.r_[xy, gz + 0.05], Rg, OPEN, MAX_D, 0),
+            (np.r_[xy, gz], Rg, OPEN, SLOW_D, 2),
+            (np.r_[xy, gz], Rg, CLOSED, SLOW_D, 14),
+            (np.r_[xy, gz + 0.04], Rg, CLOSED, SLOW_D, 0),
+            (np.r_[clear, gz + 0.07], Rg, CLOSED, SLOW_D, 0),
+            (np.r_[clear, carry], Rg, CLOSED, SLOW_D * 1.5, 0),
+            (np.r_[tray, carry], Rd, CLOSED, MAX_D, 0),
+            (np.r_[tray, drop], Rd, CLOSED, SLOW_D * 1.5, 2),
+            (np.r_[tray, drop], Rd, release, SLOW_D, 14),
+            (np.r_[tray, max(drop + 0.11, 0.26)], Rd, OPEN, MAX_D, 0),
             (np.r_[tray, carry], Rd, OPEN, MAX_D, 0),
             (look_p, look_R, OPEN, MAX_D, 0),
         ]
