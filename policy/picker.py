@@ -1001,7 +1001,7 @@ def _plan_bolt_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     # with a fixture hit all had the head on that side). The same grasp turned half a turn puts the camera
     # on top: that turn is tried first with every heading, the nearer one only if none of those is safe.
     grasps = [(Rg, head_in_x)]
-    if head_in_x > 0:
+    if head_in_x > 0 and size != "m30":       # (the M30 is left as it was: its quality fell with the turn, 0.59 -> 0.28)
         Rg2 = _down(gyaw + math.pi)
         grasps.insert(0, (Rg2, float(Rg2[:2, 0] @ (-u))))
     for Rg_k, head_k in grasps:
