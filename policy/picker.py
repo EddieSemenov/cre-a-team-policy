@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import math
+import time
 import re
 from pathlib import Path
 from typing import Any
@@ -89,6 +90,8 @@ class Planner:
         self.clauses = None      # the instruction as ordered clauses, each with its own state (see plan)
         self.clause_text = None
         self.pending = None      # the pick-and-place now running: which clause, what it took, was it held
+        self.stood_at = None     # where this policy stood a bolt on its head on the table (for the tray)
+        self.stand_dead = False  # the stand-up search found no safe route in this episode
 
     def look_chunk(self):
         qs = _interp(HOME_Q, LOOK_Q, 0.01)
@@ -1412,6 +1415,65 @@ def _plan_washer_hole(self, parts, fxy, fyaw, Rf, info, target=None):
     return self._execute(wps, info)
 
 
+def _stand_flat(self, parts, fxy, Rf, tray, info, bolt, grip, Rg, grasp_z, a, head_in_x, s_grip, d):
+    """A lying bolt gripped from straight above near its tip, turned so that it hangs head-down from a
+    level tool, and set on its head: in the tray when a heading over the tray's front or end walls keeps
+    the arm inside its safety box (never from over the block: the tool is lower than the block top), else
+    on open table where the arm has room; the upright carry takes it from there at the next look."""
+    arm = self.arm
+    t0 = time.time()                     # a repetition has 90 s of planning time in all: this search gets 5
+    look_p, look_R = arm.tip(LOOK_Q)
+    xn = np.array([0.0, 0.0, -1.0 if head_in_x > 0 else 1.0])       # head down
+    pick = [
+        (np.r_[grip, HOVER], Rg, OPEN, MAX_D, 0),
+        (np.r_[grip, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
+        (np.r_[grip, grasp_z], Rg, OPEN, SLOW_D, 2),
+        (np.r_[grip, grasp_z], Rg, CLOSED, SLOW_D, 16),
+        (np.r_[grip, 0.32], Rg, CLOSED, SLOW_D * 1.5, 0),
+    ]
+    def route(spot, zn, floor):
+        Rp = np.stack([xn, np.cross(zn, xn), zn], 1)
+        tcp_xy = spot - a * zn[:2]
+        rel = floor + 0.008 + s_grip                                 # head face 8 mm above the floor it lands on
+        return pick + [
+            (np.r_[tcp_xy, 0.32], Rp, CLOSED, SLOW_D * 1.5, 4),
+            (np.r_[tcp_xy, rel + 0.04], Rp, CLOSED, SLOW_D, 4),
+            (np.r_[tcp_xy, rel], Rp, CLOSED, SLOW_D * 0.6, 8),
+            (np.r_[tcp_xy, rel], Rp, OPEN, SLOW_D * 0.5, 16),
+            (np.r_[tcp_xy - 0.06 * zn[:2], rel + 0.01], Rp, OPEN, SLOW_D * 0.6, 0),
+            (np.r_[tcp_xy - 0.06 * zn[:2], 0.32], Rp, OPEN, MAX_D, 0),
+            (look_p, look_R, OPEN, MAX_D, 0),
+        ]
+    for ang in (0.0, math.pi / 4, -math.pi / 4, math.pi / 3, -math.pi / 3, math.pi / 2, -math.pi / 2,
+                math.pi / 12, -math.pi / 12, math.pi / 6, -math.pi / 6, 5 * math.pi / 12, -5 * math.pi / 12):
+        if time.time() - t0 > 2.5:
+            break
+        zn = np.r_[Rf @ np.array([math.cos(ang), math.sin(ang)]), 0.0]
+        plan, out = self._execute(route(tray, zn, 0.004), dict(info))
+        if plan is not None:
+            return plan, out
+    # The table: a spot clear of the fixture and of every other part, the tool pointing away from the robot
+    # or up to 90 degrees either side of that.
+    others = [p for p in parts if p is not bolt and not p.get("lean")]
+    room = lambda c: min([float(np.linalg.norm(p["xy"] - c)) - 0.5 * p["length"] for p in others] or [1.0])
+    home = np.array([0.60, -0.26])
+    spots = [grip] + [grip + k * (home - grip) / max(float(np.linalg.norm(home - grip)), 1e-9) for k in (0.08, 0.16)] + [home]
+    spots = [c for c in spots if float(np.linalg.norm(c - fxy)) > 0.24 and room(c) > 0.07
+             and 0.40 <= c[0] <= 0.80 and -0.46 <= c[1] <= 0.30]
+    for spot in spots:
+        out_dir = math.atan2(spot[1], spot[0])
+        for off in (0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0):
+            if time.time() - t0 > 5.0:
+                return None, info
+            h = out_dir + math.radians(off)
+            zn = np.array([math.cos(h), math.sin(h), 0.0])
+            plan, out = self._execute(route(spot, zn, 0.0), dict(info, mode="stand_up", spot=spot.round(3).tolist()))
+            if plan is not None:
+                self.stood_at = np.array(spot, float)
+                return plan, out
+    return None, info
+
+
 def _plan_stand_carry(self, bolt, parts, tray, Rf, info):
     """A bolt that stands on its head, for a place standing in the tray: gripped straight down on the shank
     just above the head, lifted, carried upright and set down on its head with the head 8 mm above the tray
@@ -1466,7 +1528,7 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None
     if (lb := _select(bolts, "bolt", low, tray)).get("lean"):
         return self._plan_unlean(lb, parts, info)
     self.stand_tries = getattr(self, "stand_tries", 0) + 1
-    if self.stand_tries > 4:
+    if self.stand_tries > 4 or getattr(self, "stand_dead", False):
         info["skip"] = "standing: out of tries"
         return None, info
     bolt = _select(bolts, "bolt", low, tray)
@@ -1476,6 +1538,8 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None
     not_lying = (bolt["pose"] != "lying") if bolt.get("pose") else L < 0.75 * (length + head_h)
     if getattr(self, "stand_flip", 0) % 2 == 1:
         not_lying = not not_lying             # the last grasp came up empty: take the other reading
+    if getattr(self, "stood_at", None) is not None and np.linalg.norm(bolt["xy"] - self.stood_at) < 0.09:
+        not_lying = True                      # this policy stood it there a moment ago
     if not_lying:
         # a bolt that already stands on its head is carried as it stands and set down on its head in the tray
         plan, out = _plan_stand_carry(self, bolt, parts, tray, Rf, dict(info))
@@ -1508,7 +1572,13 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None
     u3 = np.r_[u, 0.0]
     tipd = 0.138 - (0.024 / 0.067) * (d / 2)       # closed pad tips below the TCP
     release = float(np.clip((d + 0.020 + 0.018) / 0.153, 0.3, 0.6))   # open just past the shank
-    for pick_tilt in STAND_TILTS:
+    for pick_tilt, last_resort in [(t, False) for t in STAND_TILTS] + [(None, None)] + [(t, True) for t in STAND_TILTS]:
+        if pick_tilt is None:
+            # between the two passes of the tilted pick: the flat tool into the tray, then the table
+            plan, out = _stand_flat(self, parts, fxy, Rf, tray, info, bolt, grip, Rg, grasp_z, a, head_in_x, s_grip, d)
+            if plan is not None:
+                return plan, out
+            continue
         cp_, sp_ = math.cos(pick_tilt), math.sin(pick_tilt)
         av = -cp_ * up - sp_ * u3                   # approach: down and towards the head
         ad = tipd + (0.002 + PAD_X_HALF * sp_ - d / 2) / cp_   # lowest pad corner 2 mm off the table
@@ -1518,6 +1588,16 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None
         Rt = np.stack([np.cross(y, av), y, av], 1)
         bx, bz = float(u3 @ Rt[:, 0]), float(u3 @ Rt[:, 2])
         tp = np.r_[grip, d / 2] - ad * av
+        # The tilted tool's body trails up and back from the pads. Over the block it is stopped short and
+        # the fingers close on air: such a pick is left for last (after the flat tool and the table).
+        body_over_block = False
+        for k in (0.06, 0.12, 0.18, 0.24):
+            b3 = tp - k * av
+            loc = Rf.T @ (b3[:2] - fxy)
+            if -0.14 < loc[0] < 0.14 and abs(loc[1]) < 0.13 and b3[2] < BLOCK_TOP + 0.09:
+                body_over_block = True
+        if body_over_block != last_resort:
+            continue
         pick = [
             (tp - 0.12 * av, Rt, OPEN, MAX_D, 0),
             (tp - 0.04 * av, Rt, OPEN, MAX_D, 0),
@@ -1544,32 +1624,7 @@ def _plan_bolt_standing_tray(self, parts, fxy, fyaw, Rf, tray, info, target=None
             plan, out = self._execute(wps, out)
             if plan is not None:
                 return plan, out
-    # Second choice: the tool flat, 14 mm off the table, coming in over the tray's front wall or its
-    # end walls, square or on a diagonal. Never from over the block: the gripper body cannot get down there.
-    for ang in (0.0, math.pi / 4, -math.pi / 4, math.pi / 3, -math.pi / 3, math.pi / 2, -math.pi / 2):
-        c2, s2 = math.cos(ang), math.sin(ang)
-        zn = np.r_[Rf @ np.array([c2, s2]), 0.0]
-        xn = np.array([0.0, 0.0, -1.0 if head_in_x > 0 else 1.0])   # head down
-        yn = np.cross(zn, xn)
-        Rp = np.stack([xn, yn, zn], 1)
-        tcp_xy = tray - a * zn[:2]
-        wps = [
-            (np.r_[grip, HOVER], Rg, OPEN, MAX_D, 0),
-            (np.r_[grip, grasp_z + 0.05], Rg, OPEN, MAX_D, 0),
-            (np.r_[grip, grasp_z], Rg, OPEN, SLOW_D, 2),
-            (np.r_[grip, grasp_z], Rg, CLOSED, SLOW_D, 16),
-            (np.r_[grip, 0.32], Rg, CLOSED, SLOW_D * 1.5, 0),
-            (np.r_[tcp_xy, 0.32], Rp, CLOSED, SLOW_D * 1.5, 4),
-            (np.r_[tcp_xy, release_z + 0.04], Rp, CLOSED, SLOW_D, 4),
-            (np.r_[tcp_xy, release_z], Rp, CLOSED, SLOW_D * 0.6, 8),
-            (np.r_[tcp_xy, release_z], Rp, OPEN, SLOW_D * 0.5, 16),
-            (np.r_[tcp_xy - 0.06 * zn[:2], release_z + 0.01], Rp, OPEN, SLOW_D * 0.6, 0),
-            (np.r_[tcp_xy - 0.06 * zn[:2], 0.32], Rp, OPEN, MAX_D, 0),
-            (look_p, look_R, OPEN, MAX_D, 0),
-        ]
-        plan, out = self._execute(wps, dict(info))
-        if plan is not None:
-            return plan, out
+    self.stand_dead = True               # the next look would only repeat this search: do not pay for it again
     info["skip"] = "no safe approach to stand the bolt"
     return None, info
 
