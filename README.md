@@ -41,3 +41,9 @@ bolt_to_tray 96.57, bolt_and_nut_to_fixture 75.76, hidden tasks 76.59 / 67.22 / 
 | `tests/` | Parser tests and the classifier fallback test |
 | `tools/cropnet/` | How the classifier was trained and checked; not loaded by the policy, and it needs packages the judged image does not have |
 | `scripts/`, `rc_sdk/`, `examples/` | From the contest's starter: self-test, the HTTP server around the policy class, example servers |
+
+## Licence
+
+My code (`policy/`, `tests/`, `tools/`) is MIT licensed, see [LICENSE](LICENSE). `scripts/`, `rc_sdk/` and
+`examples/` come from the contest's starter pack and belong to the organisers; the MIT licence does not cover
+them.
